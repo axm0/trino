@@ -215,6 +215,35 @@ public class IntArrayBlockBuilder
     }
 
     @Override
+    public void appendPositions(ValueBlock[] blocks, int[] blockIndexes, int[] positions, int offset, int length)
+    {
+        if (length == 0) {
+            return;
+        }
+
+        ensureCapacity(positionCount + length);
+
+        for (int i = 0; i < length; i++) {
+            IntArrayBlock intArrayBlock = (IntArrayBlock) blocks[blockIndexes[offset + i]];
+            if (intArrayBlock.mayHaveNull()) {
+                // nothing is appended yet, because the position count is not updated
+                BlockBuilder.super.appendPositions(blocks, blockIndexes, positions, offset, length);
+                return;
+            }
+            values[positionCount + i] = intArrayBlock.getRawValues()[intArrayBlock.getRawValuesOffset() + positions[offset + i]];
+        }
+        if (valueIsValid != null) {
+            setBits(valueIsValid, 0, positionCount, length);
+        }
+        hasNonNullValue = true;
+        positionCount += length;
+
+        if (blockBuilderStatus != null) {
+            blockBuilderStatus.addBytes(length * IntArrayBlock.SIZE_IN_BYTES_PER_POSITION);
+        }
+    }
+
+    @Override
     public BlockBuilder appendNull()
     {
         ensureCapacity(positionCount + 1);

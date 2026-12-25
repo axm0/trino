@@ -85,6 +85,14 @@ final class TestVariableWidthBlockBuilder
         builder.appendPositions(source, new int[] {-1, 3, 2, 1, -1}, 1, 3);
         assertThat(pageBuilderStatus.getSizeInBytes()).isEqualTo(expectedBytes);
         assertThat(pageBuilderStatus.isFull()).isTrue();
+
+        ValueBlock[] sources = {
+                new VariableWidthBlockBuilder(null, 1, 0).writeEntry(utf8Slice("first")).buildValueBlock(),
+                new VariableWidthBlockBuilder(null, 1, 0).writeEntry(utf8Slice("second")).buildValueBlock(),
+        };
+        expectedBytes += 3 * (Integer.BYTES + Byte.BYTES) + "first".length() + 2 * "second".length();
+        builder.appendPositions(sources, new int[] {-1, 1, 0, 1, -1}, new int[] {-1, 0, 0, 0, -1}, 1, 3);
+        assertThat(pageBuilderStatus.getSizeInBytes()).isEqualTo(expectedBytes);
     }
 
     @Test
@@ -393,7 +401,7 @@ final class TestVariableWidthBlockBuilder
     @Override
     protected List<String> getTestValues()
     {
-        return List.of("a", "bb", "cCc", "dddd", "eeEee");
+        return List.of("", "bb", "cCc", "dddd", "eeEee");
     }
 
     @Override

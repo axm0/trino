@@ -342,6 +342,53 @@ public class VariableWidthBlockBuilder
     }
 
     @Override
+    public void appendPositions(ValueBlock[] blocks, int[] blockIndexes, int[] positions, int offset, int length)
+    {
+        if (length == 0) {
+            return;
+        }
+
+        ensureCapacity(positionCount + length);
+
+        // update the offsets and compute the total size
+        int initialOffset = offsets[positionCount];
+        long totalSize = 0;
+        for (int i = 0; i < length; i++) {
+            VariableWidthBlock variableWidthBlock = (VariableWidthBlock) blocks[blockIndexes[offset + i]];
+            if (variableWidthBlock.mayHaveNull()) {
+                // nothing is appended yet, because the position count is not updated
+                BlockBuilder.super.appendPositions(blocks, blockIndexes, positions, offset, length);
+                return;
+            }
+            int[] rawOffsets = variableWidthBlock.getRawOffsets();
+            int rawPosition = variableWidthBlock.getRawArrayBase() + positions[offset + i];
+            totalSize += rawOffsets[rawPosition + 1] - rawOffsets[rawPosition];
+            offsets[positionCount + i + 1] = (int) (initialOffset + totalSize);
+        }
+        // grow the buffer for the new data, which fails when the size does not fit in an array
+        ensureFreeSpace((int) min(totalSize, Integer.MAX_VALUE));
+
+        // copy values to buffer
+        for (int i = 0; i < length; i++) {
+            VariableWidthBlock variableWidthBlock = (VariableWidthBlock) blocks[blockIndexes[offset + i]];
+            int sourceStart = variableWidthBlock.getRawOffsets()[variableWidthBlock.getRawArrayBase() + positions[offset + i]];
+            int targetStart = offsets[positionCount + i];
+            Slice rawSlice = variableWidthBlock.getRawSlice();
+            System.arraycopy(rawSlice.byteArray(), rawSlice.byteArrayOffset() + sourceStart, bytes, targetStart, offsets[positionCount + i + 1] - targetStart);
+        }
+
+        if (valueIsValid != null) {
+            setBits(valueIsValid, 0, positionCount, length);
+        }
+        hasNonNullValue = true;
+        positionCount += length;
+
+        if (blockBuilderStatus != null) {
+            blockBuilderStatus.addBytes(length * SIZE_IN_BYTES_PER_POSITION + (int) totalSize);
+        }
+    }
+
+    @Override
     public BlockBuilder appendNull()
     {
         hasNullValue = true;

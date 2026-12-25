@@ -227,6 +227,40 @@ abstract class AbstractTestBlockBuilder<T>
     }
 
     @Test
+    public void testAppendPositionsFromSeveralBlocks()
+    {
+        List<T> values = getTestValues();
+        for (int offset : OFFSETS) {
+            ValueBlock[] inputBlocks = {
+                    createOffsetBlock(values, offset),
+                    createOffsetBlock(values.reversed(), offset),
+                    // never selected
+                    null,
+                    createOffsetBlockWithOddPositionsNull(values, offset),
+            };
+
+            BlockBuilder blockBuilder = createBlockBuilder();
+            blockBuilder.appendPositions(inputBlocks, new int[] {-100, 0, 1, 1, 0, -100}, new int[] {-100, 0, 1, 0, 2, -100}, 1, 4);
+            assertThat(blockBuilder.buildValueBlock().mayHaveNull()).isFalse();
+            blockBuilder.appendPositions(inputBlocks, new int[] {-100, 0, 3, 3}, new int[] {-100, 1, 1, 2}, 1, 3);
+            assertThat(blockBuilder.buildValueBlock().mayHaveNull()).isTrue();
+            // append non-null values to a builder that already has nulls
+            blockBuilder.appendPositions(inputBlocks, new int[] {1, 0}, new int[] {4, 4}, 0, 2);
+
+            assertThat(blockToValues(blockBuilder.buildValueBlock())).containsExactly(
+                    values.get(0),
+                    values.get(3),
+                    values.get(4),
+                    values.get(2),
+                    values.get(1),
+                    null,
+                    values.get(2),
+                    values.get(0),
+                    values.get(4));
+        }
+    }
+
+    @Test
     public void testResetTo()
     {
         List<T> values = getTestValues();

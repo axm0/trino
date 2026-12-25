@@ -56,6 +56,18 @@ public interface BlockBuilder
     void appendPositions(ValueBlock block, int[] positions, int offset, int length);
 
     /**
+     * Append values from several blocks. Every index {@code i} in the specified range of the arrays selects
+     * the position {@code positions[i]} of the block {@code blocks[blockIndexes[i]]}. Blocks that are not
+     * selected by the range may be null.
+     */
+    default void appendPositions(ValueBlock[] blocks, int[] blockIndexes, int[] positions, int offset, int length)
+    {
+        for (int i = offset; i < offset + length; i++) {
+            append(blocks[blockIndexes[i]], positions[i]);
+        }
+    }
+
+    /**
      * Append the values in the specified range of a Block, this should be used only when
      * the Block type can be potentially something other than ValueBlock.
      */
