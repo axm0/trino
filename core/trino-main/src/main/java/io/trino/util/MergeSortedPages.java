@@ -24,6 +24,9 @@ import io.trino.operator.WorkProcessor.ProcessState;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.ValueBlock;
+import io.trino.spi.type.FixedWidthType;
 import io.trino.spi.type.Type;
 
 import java.util.List;
@@ -31,7 +34,10 @@ import java.util.OptionalLong;
 import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
+import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 
 public final class MergeSortedPages
@@ -101,7 +107,7 @@ public final class MergeSortedPages
         /**
          * Tests whether the page that is being built has to be finished before the given row is appended to it.
          * It is called once for every row, in the output order, after all the preceding rows were appended.
-         * Using a custom predicate disables run copying so that every row can be tested.
+         * Using a custom predicate disables copying rows in runs and in batches so that every row can be tested.
          */
         boolean test(PageBuilder pageBuilder, Page page, int position);
     }
@@ -121,12 +127,20 @@ public final class MergeSortedPages
         private static final int ROWS_PER_YIELD_CHECK = 1024;
         // makes a finished source lose against every row with a smaller sort key prefix without looking at its page
         private static final long FINISHED_SOURCE_PREFIX = Long.MAX_VALUE;
+        // collecting rows costs the same for any number of columns, and fewer columns do not make up for it
+        private static final int MIN_BATCH_CHANNELS = 4;
+        // runs of this average length or longer are copied faster one run at a time
+        private static final int BATCH_AVERAGE_RUN_LIMIT = 3;
+        // copying a batch looks at every source for every column, and a few rows per source do not make up for it
+        private static final int MIN_BATCH_ROWS_PER_SOURCE = 8;
+        // keeps the arrays of the batch small
+        private static final int MAX_BATCH_ROWS = 1024;
 
         private final List<WorkProcessor<Page>> sources;
         private final PageWithPositionComparator comparator;
         private final int[] outputChannels;
         private final PageBreakPredicate pageBreakPredicate;
-        // a run of rows can be copied at once only when the page break predicate does not have to see every row
+        // rows can be copied in runs and in batches only when the page break predicate does not have to see every row
         private final boolean copyRuns;
         private final boolean updateMemoryAfterEveryPosition;
         private final DriverYieldSignal yieldSignal;
@@ -152,6 +166,22 @@ public final class MergeSortedPages
         private int runSource = NO_SOURCE;
         private int runStart;
         private int runLength;
+        // number of runs in the page that is being built
+        private int pageRuns;
+
+        // Rows that are copied to the page builder together, column by column. The batch refers to the current pages
+        // of the sources, so it has to be copied before any of these pages is released.
+        private int[] batchSources = new int[0];
+        private int[] batchPositions = new int[0];
+        private int batchSize;
+        // bytes that the batched rows add to the page builder
+        private long batchSizeInBytes;
+        // bytes that the fixed width columns of a row add to the page builder
+        private final int fixedWidthRowSizeInBytes;
+        // input channels of the other output columns
+        private final int[] variableWidthChannels;
+        // whether the rows of the page that is being built are batched
+        private boolean batchRows;
 
         private long remaining;
         private boolean lastProcessYielded;
@@ -178,6 +208,19 @@ public final class MergeSortedPages
             requireNonNull(outputTypes, "outputTypes is null");
             checkArgument(this.outputChannels.length == outputTypes.size(), "outputChannels and outputTypes must be the same size");
             this.pageBuilder = new PageBuilder(outputTypes);
+            int fixedWidthRowSizeInBytes = 0;
+            ImmutableList.Builder<Integer> variableWidthChannels = ImmutableList.builder();
+            for (int channel = 0; channel < this.outputChannels.length; channel++) {
+                if (outputTypes.get(channel) instanceof FixedWidthType fixedWidthType) {
+                    // the page size counts one byte per value for nulls
+                    fixedWidthRowSizeInBytes += fixedWidthType.getFixedSize() + Byte.BYTES;
+                }
+                else {
+                    variableWidthChannels.add(this.outputChannels[channel]);
+                }
+            }
+            this.fixedWidthRowSizeInBytes = fixedWidthRowSizeInBytes;
+            this.variableWidthChannels = Ints.toArray(variableWidthChannels.build());
             requireNonNull(aggregatedMemoryContext, "aggregatedMemoryContext is null");
             this.outputMemoryContext = aggregatedMemoryContext.newLocalMemoryContext(MergeSortedPages.class.getSimpleName());
             this.sourceMemoryContexts = new LocalMemoryContext[sources.size()];
@@ -231,6 +274,7 @@ public final class MergeSortedPages
                     Page outputPage = null;
                     if (pageBreakPredicate.test(pageBuilder, page, position)) {
                         outputPage = buildPage();
+                        updateBatchRows(outputPage.getPositionCount());
                     }
                     runSource = source;
                     runStart = position;
@@ -304,8 +348,8 @@ public final class MergeSortedPages
         private void advance(int source, Page page, int position)
         {
             if (remaining > 0 && --remaining == 0) {
-                // Copy the last run before releasing partly read pages. No source needs to be polled again.
-                copyRun();
+                // Copy the last rows before releasing partly read pages. No source needs to be polled again.
+                copySelectedRows();
                 for (int index = 0; index < pages.length; index++) {
                     pages[index] = null;
                     sourceMemoryContexts[index].close();
@@ -323,14 +367,14 @@ public final class MergeSortedPages
             }
 
             // rows selected from the page have to be copied before the page is released
-            copyRun();
+            copySelectedRows();
             pages[source] = null;
             pendingSource = source;
         }
 
         private ProcessState<Page> finish()
         {
-            copyRun();
+            copySelectedRows();
             if (pageBuilder.isEmpty()) {
                 outputMemoryContext.close();
                 return ProcessState.finished();
@@ -338,11 +382,28 @@ public final class MergeSortedPages
             return ProcessState.ofResult(buildPage());
         }
 
+        /**
+         * Copies the current run and the batch, so that all selected rows are in the page builder afterwards.
+         */
+        private void copySelectedRows()
+        {
+            copyRun();
+            copyBatch();
+        }
+
         private void copyRun()
         {
             if (runLength == 0) {
                 return;
             }
+
+            pageRuns++;
+            if (batchRows && batchSize + runLength <= MAX_BATCH_ROWS) {
+                addRunToBatch();
+                return;
+            }
+            // earlier rows have to be copied first
+            copyBatch();
 
             Page runPage = pages[runSource];
             if (runLength == 1) {
@@ -366,8 +427,89 @@ public final class MergeSortedPages
             }
         }
 
+        private void addRunToBatch()
+        {
+            for (int index = 0; index < runLength; index++) {
+                batchSources[batchSize + index] = runSource;
+                batchPositions[batchSize + index] = runStart + index;
+            }
+            batchSize += runLength;
+            batchSizeInBytes += runSizeInBytes();
+            runSource = NO_SOURCE;
+            runLength = 0;
+
+            // the page size does not include the batched rows, so they are copied as soon as they fill the page
+            if (batchSize == MAX_BATCH_ROWS || pageBuilder.getSizeInBytes() + batchSizeInBytes >= DEFAULT_MAX_PAGE_SIZE_IN_BYTES) {
+                copyBatch();
+            }
+        }
+
+        private long runSizeInBytes()
+        {
+            Page runPage = pages[runSource];
+            long sizeInBytes = (long) runLength * fixedWidthRowSizeInBytes;
+            for (int inputChannel : variableWidthChannels) {
+                Block block = runPage.getBlock(inputChannel);
+                if (block instanceof ValueBlock) {
+                    sizeInBytes += block.getRegionSizeInBytes(runStart, runLength);
+                }
+                else {
+                    // a dictionary block estimates the size of a region from the average size of its values
+                    ValueBlock valueBlock = block.getUnderlyingValueBlock();
+                    for (int position = runStart; position < runStart + runLength; position++) {
+                        sizeInBytes += valueBlock.getRegionSizeInBytes(block.getUnderlyingValuePosition(position), 1);
+                    }
+                }
+            }
+            return sizeInBytes;
+        }
+
+        private void copyBatch()
+        {
+            if (batchSize == 0) {
+                return;
+            }
+
+            boolean[] batchedSources = new boolean[pages.length];
+            for (int row = 0; row < batchSize; row++) {
+                batchedSources[batchSources[row]] = true;
+            }
+            for (int channel = 0; channel < outputChannels.length; channel++) {
+                copyBatchColumn(pageBuilder.getBlockBuilder(channel), outputChannels[channel], batchedSources);
+            }
+            pageBuilder.declarePositions(batchSize);
+            batchSize = 0;
+            batchSizeInBytes = 0;
+        }
+
+        private void copyBatchColumn(BlockBuilder blockBuilder, int inputChannel, boolean[] batchedSources)
+        {
+            Block[] blocks = new Block[pages.length];
+            ValueBlock[] valueBlocks = new ValueBlock[pages.length];
+            boolean encoded = false;
+            for (int source = 0; source < pages.length; source++) {
+                if (batchedSources[source]) {
+                    Block block = pages[source].getBlock(inputChannel);
+                    blocks[source] = block;
+                    valueBlocks[source] = block.getUnderlyingValueBlock();
+                    encoded |= !(block instanceof ValueBlock);
+                }
+            }
+
+            int[] valuePositions = batchPositions;
+            if (encoded) {
+                valuePositions = new int[batchSize];
+                for (int row = 0; row < batchSize; row++) {
+                    valuePositions[row] = blocks[batchSources[row]].getUnderlyingValuePosition(batchPositions[row]);
+                }
+            }
+            blockBuilder.appendPositions(valueBlocks, batchSources, valuePositions, 0, batchSize);
+        }
+
         private Page buildPage()
         {
+            // the batch is copied before a run is appended directly, so a page never gets full with rows left in the batch
+            checkState(batchSize == 0, "Page is built before all of its rows are copied");
             if (!updateMemoryAfterEveryPosition) {
                 // update memory usage just before producing page to cap from top
                 outputMemoryContext.setBytes(pageBuilder.getRetainedSizeInBytes());
@@ -378,6 +520,22 @@ public final class MergeSortedPages
                 outputMemoryContext.setBytes(pageBuilder.getRetainedSizeInBytes());
             }
             return page;
+        }
+
+        /**
+         * Decides whether the rows of the next page are batched. Rows usually keep interleaving like in the finished page.
+         */
+        private void updateBatchRows(int pageRows)
+        {
+            batchRows = copyRuns &&
+                    outputChannels.length >= MIN_BATCH_CHANNELS &&
+                    pageRows < (long) pageRuns * BATCH_AVERAGE_RUN_LIMIT &&
+                    min(pageRows, MAX_BATCH_ROWS) >= (long) sources.size() * MIN_BATCH_ROWS_PER_SOURCE;
+            if (batchRows && batchSources.length == 0) {
+                batchSources = new int[MAX_BATCH_ROWS];
+                batchPositions = new int[MAX_BATCH_ROWS];
+            }
+            pageRuns = 0;
         }
 
         private void buildTree()

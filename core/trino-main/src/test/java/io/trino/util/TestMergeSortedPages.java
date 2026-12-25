@@ -14,7 +14,11 @@
 package io.trino.util;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
+import com.google.common.primitives.Ints;
 import com.google.common.util.concurrent.SettableFuture;
+import io.airlift.slice.Slice;
+import io.trino.RowPagesBuilder;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.operator.DriverYieldSignal;
 import io.trino.operator.PageWithPositionComparator;
@@ -23,13 +27,16 @@ import io.trino.operator.WorkProcessor;
 import io.trino.operator.WorkProcessor.ProcessState;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
+import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.connector.SortOrder;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.OrderingCompiler;
 import io.trino.testing.MaterializedResult;
+import io.trino.testing.MaterializedRow;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -38,12 +45,18 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.OptionalLong;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
+import static io.trino.block.BlockAssertions.createIntsBlock;
+import static io.trino.block.BlockAssertions.createLongDecimalsBlock;
+import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.operator.OperatorAssertion.toMaterializedResult;
 import static io.trino.operator.WorkProcessorAssertion.assertBlocks;
@@ -56,6 +69,7 @@ import static io.trino.spi.connector.SortOrder.ASC_NULLS_FIRST;
 import static io.trino.spi.connector.SortOrder.DESC_NULLS_FIRST;
 import static io.trino.spi.connector.SortOrder.DESC_NULLS_LAST;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -593,6 +607,132 @@ public class TestMergeSortedPages
     }
 
     @Test
+    public void testRowsInterleaveInPartOfOutput()
+    {
+        // Rows alternate between the sources, then come in long runs, and then alternate again. Each part spans
+        // several output pages, and the limit is in the last part.
+        int rowCount = 100_000;
+        int limit = 95_000;
+        List<List<Long>> sourceKeys = ImmutableList.of(new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
+        for (int key = 0; key < rowCount; key++) {
+            boolean longRuns = key >= 30_000 && key < 60_000;
+            sourceKeys.get((longRuns ? key / 1_000 : key) % sourceKeys.size()).add((long) key);
+        }
+        Random random = new Random(42);
+        List<List<Page>> sources = sourceKeys.stream()
+                .map(keys -> Lists.partition(keys, 1_500).stream()
+                        .map(pageKeys -> createPageWithEncodedColumns(pageKeys, random))
+                        .collect(toImmutableList()))
+                .collect(toImmutableList());
+
+        List<Integer> outputChannels = ImmutableList.of(3, 0, 4, 2, 1);
+        List<Type> outputTypes = ImmutableList.of(INTEGER, BIGINT, createDecimalType(30), VARCHAR, VARCHAR);
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext().newAggregatedMemoryContext();
+        List<Page> pages = drain(MergeSortedPages.mergeSortedPages(
+                sources.stream()
+                        .map(WorkProcessor::fromIterable)
+                        .collect(toImmutableList()),
+                ORDERING_COMPILER.compilePageWithPositionComparator(ImmutableList.of(BIGINT), ImmutableList.of(0), ImmutableList.of(ASC_NULLS_FIRST)),
+                outputChannels,
+                outputTypes,
+                OptionalLong.of(limit),
+                memoryContext,
+                new DriverYieldSignal()));
+
+        for (Page page : pages) {
+            // a page can exceed the limit by its last run, which has at most 1,000 rows of less than 200 bytes
+            assertThat(page.getSizeInBytes()).isLessThan(DEFAULT_MAX_PAGE_SIZE_IN_BYTES * 5L / 4);
+        }
+        List<Page> inputPages = sources.stream()
+                .flatMap(List::stream)
+                .map(page -> page.getColumns(Ints.toArray(outputChannels)))
+                .collect(toImmutableList());
+        List<MaterializedRow> expectedRows = toMaterializedResult(outputTypes, inputPages).getMaterializedRows().stream()
+                .sorted(Comparator.comparingLong(row -> (long) row.getField(1)))
+                .limit(limit)
+                .collect(toImmutableList());
+        assertThat(toMaterializedResult(outputTypes, pages).getMaterializedRows()).isEqualTo(expectedRows);
+        assertThat(memoryContext.getBytes()).isEqualTo(0L);
+    }
+
+    /**
+     * Creates a page with the given keys in the first column. The other columns have random values and encodings.
+     */
+    private static Page createPageWithEncodedColumns(List<Long> keys, Random random)
+    {
+        int positionCount = keys.size();
+        BlockBuilder keyBuilder = BIGINT.createBlockBuilder(null, positionCount);
+        keys.forEach(key -> BIGINT.writeLong(keyBuilder, key));
+
+        Block[] blocks = {
+                keyBuilder.build(),
+                createStringsBlock("", "a", "b".repeat(100), null),
+                createStringsBlock("c".repeat(50), "", "d", null),
+                createIntsBlock(1, 2, 3, null),
+                createLongDecimalsBlock("1", "-2", "3", null),
+        };
+        for (int channel = 1; channel < blocks.length; channel++) {
+            Block values = blocks[channel];
+            // some blocks have no nulls, and most of them start in the middle of their arrays
+            int[] ids = random.ints(positionCount + 5, 0, random.nextInt(3, 5)).toArray();
+            blocks[channel] = switch (random.nextInt(4)) {
+                case 0 -> RunLengthEncodedBlock.create(values.getSingleValueBlock(ids[0]), positionCount);
+                case 1 -> DictionaryBlock.create(ids.length, values, ids).getRegion(5, positionCount);
+                default -> values.copyPositions(ids, 0, ids.length).getRegion(5, positionCount);
+            };
+        }
+        return new Page(blocks);
+    }
+
+    @Test
+    public void testPageSizeWhenInterleavedRowsGetLarger()
+    {
+        int sourceCount = 32;
+        int smallRowCount = 32_000;
+        int largeRowCount = 1_000;
+        int runLength = 2;
+        Slice smallValue = utf8Slice("a".repeat(20));
+        Slice largeValue = utf8Slice("b".repeat(10_000));
+        List<Type> types = ImmutableList.of(BIGINT, VARCHAR, INTEGER, INTEGER);
+        List<PageBuilder> pageBuilders = Stream.generate(() -> new PageBuilder(types))
+                .limit(sourceCount)
+                .collect(toImmutableList());
+        for (int key = 0; key < smallRowCount + largeRowCount; key++) {
+            PageBuilder pageBuilder = pageBuilders.get(key / runLength % sourceCount);
+            pageBuilder.declarePosition();
+            BIGINT.writeLong(pageBuilder.getBlockBuilder(0), key);
+            VARCHAR.writeSlice(pageBuilder.getBlockBuilder(1), key < smallRowCount ? smallValue : largeValue);
+            INTEGER.writeLong(pageBuilder.getBlockBuilder(2), key);
+            INTEGER.writeLong(pageBuilder.getBlockBuilder(3), key);
+        }
+
+        ImmutableList.Builder<WorkProcessor<Page>> sources = ImmutableList.builder();
+        for (int source = 0; source < sourceCount; source++) {
+            Page page = pageBuilders.get(source).build();
+            if (source % 2 == 0) {
+                int[] ids = IntStream.range(0, page.getPositionCount()).toArray();
+                page = new Page(page.getBlock(0), DictionaryBlock.create(ids.length, page.getBlock(1), ids), page.getBlock(2), page.getBlock(3));
+            }
+            sources.add(WorkProcessor.of(page));
+        }
+
+        List<Page> pages = drain(MergeSortedPages.mergeSortedPages(
+                sources.build(),
+                ORDERING_COMPILER.compilePageWithPositionComparator(ImmutableList.of(BIGINT), ImmutableList.of(0), ImmutableList.of(ASC_NULLS_FIRST)),
+                ImmutableList.of(1, 0, 2, 3),
+                ImmutableList.of(VARCHAR, BIGINT, INTEGER, INTEGER),
+                OptionalLong.empty(),
+                newSimpleAggregatedMemoryContext(),
+                new DriverYieldSignal()));
+
+        assertThat(pages.stream().mapToInt(Page::getPositionCount).sum()).isEqualTo(smallRowCount + largeRowCount);
+        for (Page page : pages) {
+            // a page can exceed the limit by its last run, and a row has less than 100 bytes besides the large value
+            assertThat(page.getSizeInBytes()).isLessThan(DEFAULT_MAX_PAGE_SIZE_IN_BYTES + runLength * (largeValue.length() + 100));
+        }
+    }
+
+    @Test
     public void testRunsWithWideVarcharColumn()
     {
         int sourceCount = 2;
@@ -755,19 +895,36 @@ public class TestMergeSortedPages
     @Test
     public void testPageBreakPredicate()
     {
-        List<Type> types = ImmutableList.of(INTEGER);
-        List<Integer> testedPositions = new ArrayList<>();
+        // without a custom predicate, these rows would be copied in runs and in batches
+        int rowCount = 90;
+        int rowsPerPage = 40;
+        List<Type> types = ImmutableList.of(INTEGER, INTEGER, INTEGER, INTEGER);
+        List<RowPagesBuilder> sources = ImmutableList.of(rowPagesBuilder(types), rowPagesBuilder(types));
+        MaterializedResult.Builder expected = resultBuilder(types);
+        for (int key = 0; key < rowCount; key++) {
+            sources.get(key / 2 % sources.size()).row(key, key, key, key);
+            expected.row(key, key, key, key);
+        }
+
+        List<Integer> testedKeys = new ArrayList<>();
+        AtomicInteger pageRows = new AtomicInteger();
         WorkProcessor<Page> mergedPages = MergeSortedPages.mergeSortedPages(
-                ImmutableList.of(
-                        WorkProcessor.fromIterable(rowPagesBuilder(types).row(1).row(2).row(5).build()),
-                        WorkProcessor.fromIterable(rowPagesBuilder(types).row(3).row(4).build())),
-                new SimplePageWithPositionComparator(types, ImmutableList.of(0), ImmutableList.of(ASC_NULLS_FIRST), TYPE_OPERATORS_CACHE),
-                ImmutableList.of(0),
+                sources.stream()
+                        .map(source -> WorkProcessor.fromIterable(source.build()))
+                        .collect(toImmutableList()),
+                new SimplePageWithPositionComparator(ImmutableList.of(INTEGER), ImmutableList.of(0), ImmutableList.of(ASC_NULLS_FIRST), TYPE_OPERATORS_CACHE),
+                ImmutableList.of(0, 1, 2, 3),
                 types,
                 (pageBuilder, page, position) -> {
-                    testedPositions.add(INTEGER.getInt(page.getBlock(0), position));
+                    testedKeys.add(INTEGER.getInt(page.getBlock(0), position));
                     // every preceding row of the current output page is already in the page builder
-                    return pageBuilder.getPositionCount() == 2;
+                    assertThat(pageBuilder.getPositionCount()).isEqualTo(pageRows.get());
+                    boolean pageBreak = pageRows.get() == rowsPerPage;
+                    if (pageBreak) {
+                        pageRows.set(0);
+                    }
+                    pageRows.incrementAndGet();
+                    return pageBreak;
                 },
                 true,
                 newSimpleAggregatedMemoryContext(),
@@ -776,16 +933,9 @@ public class TestMergeSortedPages
         List<Page> pages = drain(mergedPages);
         assertThat(pages)
                 .extracting(Page::getPositionCount)
-                .containsExactly(2, 2, 1);
-        assertThat(toMaterializedResult(types, pages))
-                .containsExactlyElementsOf(resultBuilder(types)
-                        .row(1)
-                        .row(2)
-                        .row(3)
-                        .row(4)
-                        .row(5)
-                        .build());
-        assertThat(testedPositions).containsExactly(1, 2, 3, 4, 5);
+                .containsExactly(40, 40, 10);
+        assertThat(toMaterializedResult(types, pages)).containsExactlyElementsOf(expected.build());
+        assertThat(testedKeys).isEqualTo(IntStream.range(0, rowCount).boxed().collect(toImmutableList()));
     }
 
     private static List<Page> drain(WorkProcessor<Page> mergedPages)
