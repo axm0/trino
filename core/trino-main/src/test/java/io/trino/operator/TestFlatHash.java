@@ -94,7 +94,7 @@ public class TestFlatHash
 
         BlockBuilder[] blockBuilders = types.stream().map(type -> type.createBlockBuilder(null, keyCount)).toArray(BlockBuilder[]::new);
         for (int groupId = 0; groupId < keyCount; groupId++) {
-            flatHash.appendTo(groupId, blockBuilders);
+            flatHash.appendTo(groupId, 1, blockBuilders);
         }
         for (int i = 0; i < blocks.length; i++) {
             assertBlockEquals(types.get(i), blockBuilders[i].build(), blocks[i]);
@@ -145,7 +145,6 @@ public class TestFlatHash
 
     private static void testReleaseWhileProducingOutput(List<Type> types)
     {
-        FlatHash flatHash = createFlatHash(types, false, 1);
         FlatHashStrategy flatHashStrategy = COMPILER.getFlatHashStrategy(types);
         int recordSize = (flatHashStrategy.usesSharedPointer() ? AppendOnlyVariableWidthData.POINTER_SIZE : 0) + flatHashStrategy.getTotalFlatFixedLength();
         int recordsPerSlab = 1 << FixedSizeRecords.slabShift(recordSize);
@@ -163,28 +162,36 @@ public class TestFlatHash
         for (int i = 1; i < blocks.length; i++) {
             blocks[i] = types.get(i) == VARCHAR ? stringBlock : arrayBlock;
         }
-        for (int position = 0; position < groupCount; position++) {
-            flatHash.putIfAbsent(blocks, position);
-        }
 
-        flatHash.startReleasingOutput();
-        BlockBuilder[] blockBuilders = types.stream().map(type -> type.createBlockBuilder(null, groupCount)).toArray(BlockBuilder[]::new);
-        for (int groupId = 0; groupId < groupCount; groupId++) {
-            long sizeBefore = flatHash.getEstimatedSize();
-            flatHash.appendTo(groupId, blockBuilders);
-            long releasedBytes = sizeBefore - flatHash.getEstimatedSize();
-            if (groupId > 0 && groupId % recordsPerSlab == 0) {
-                // the previous slab, and at least half of the strings of its records
-                assertThat(releasedBytes).isGreaterThan(recordsPerSlab * (recordSize + 50L));
+        // one group at a time, ranges that end at, or cross, the end of a slab, and everything at once
+        for (int rangeSize : new int[] {1, 256, 1_000, groupCount}) {
+            FlatHash flatHash = createFlatHash(types, false, 1);
+            for (int position = 0; position < groupCount; position++) {
+                flatHash.putIfAbsent(blocks, position);
             }
-            else {
-                assertThat(releasedBytes).isZero();
+
+            flatHash.startReleasingOutput();
+            BlockBuilder[] blockBuilders = types.stream().map(type -> type.createBlockBuilder(null, groupCount)).toArray(BlockBuilder[]::new);
+            for (int groupId = 0; groupId < groupCount; groupId += rangeSize) {
+                int count = min(rangeSize, groupCount - groupId);
+                long sizeBefore = flatHash.getEstimatedSize();
+                flatHash.appendTo(groupId, count, blockBuilders);
+                long releasedBytes = sizeBefore - flatHash.getEstimatedSize();
+                int startedSlabs = (groupId + count - 1) / recordsPerSlab - (groupId == 0 ? 0 : (groupId - 1) / recordsPerSlab);
+                if (startedSlabs > 0) {
+                    // each previous slab, and at least half of the strings of its records
+                    assertThat(releasedBytes).isGreaterThan((recordSize + 50L) * recordsPerSlab * startedSlabs);
+                }
+                else {
+                    assertThat(releasedBytes).isZero();
+                }
+                // the last group just produced is still there
+                int lastGroupId = groupId + count - 1;
+                assertThat(flatHash.hashPosition(lastGroupId)).isEqualTo(flatHashStrategy.hash(blocks, lastGroupId));
             }
-            // the group just produced is still there
-            assertThat(flatHash.hashPosition(groupId)).isEqualTo(flatHashStrategy.hash(blocks, groupId));
-        }
-        for (int i = 0; i < blocks.length; i++) {
-            assertBlockEquals(types.get(i), blockBuilders[i].build(), blocks[i]);
+            for (int i = 0; i < blocks.length; i++) {
+                assertBlockEquals(types.get(i), blockBuilders[i].build(), blocks[i]);
+            }
         }
     }
 
@@ -209,7 +216,7 @@ public class TestFlatHash
         long sizeBeforeOutput = flatHash.getEstimatedSize();
         BlockBuilder[] blockBuilders = {VARCHAR.createBlockBuilder(null, firstGroupOfSlab + 1), VARCHAR.createBlockBuilder(null, firstGroupOfSlab + 1)};
         for (int groupId = 0; groupId <= firstGroupOfSlab; groupId++) {
-            flatHash.appendTo(groupId, blockBuilders);
+            flatHash.appendTo(groupId, 1, blockBuilders);
         }
         // the previous slab and its strings are released, but nothing of the group just produced
         assertThat(flatHash.getEstimatedSize()).isLessThan(sizeBeforeOutput);
@@ -247,7 +254,7 @@ public class TestFlatHash
     private static void assertGroup(FlatHash flatHash, int groupId, long expectedLong, String expectedString)
     {
         BlockBuilder[] blockBuilders = {BIGINT.createFixedSizeBlockBuilder(1), VARCHAR.createBlockBuilder(null, 1)};
-        flatHash.appendTo(groupId, blockBuilders);
+        flatHash.appendTo(groupId, 1, blockBuilders);
         assertThat(BIGINT.getLong(blockBuilders[0].build(), 0)).isEqualTo(expectedLong);
         Slice string = VARCHAR.getSlice(blockBuilders[1].build(), 0);
         assertThat(string.toStringUtf8()).isEqualTo(expectedString);

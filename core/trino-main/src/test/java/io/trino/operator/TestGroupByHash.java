@@ -61,6 +61,7 @@ import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static java.lang.Math.min;
 import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -348,10 +349,11 @@ public class TestGroupByHash
                 .hasMessage("already releasing output");
 
         PageBuilder pageBuilder = new PageBuilder(ImmutableList.of(type));
-        for (int groupId = 0; groupId < keyCount; groupId++) {
-            pageBuilder.declarePosition();
+        for (int groupId = 0; groupId < half; groupId++) {
             groupByHash.appendValuesTo(groupId, pageBuilder);
         }
+        groupByHash.appendValuesTo(half, keyCount - half, pageBuilder);
+        pageBuilder.declarePositions(keyCount);
         Block output = pageBuilder.build().getBlock(0);
         assertThat(output).isInstanceOf(keys.getClass());
         BlockAssertions.assertBlockEquals(type, output, keys);
@@ -469,12 +471,15 @@ public class TestGroupByHash
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("groupId already released");
 
-        for (; groupId < valuesBlock.getPositionCount(); groupId++) {
-            groupByHash.appendValuesTo(groupId, pageBuilder);
-            pageBuilder.declarePosition();
+        while (groupId < valuesBlock.getPositionCount()) {
+            int count = min(1_000, valuesBlock.getPositionCount() - groupId);
+            groupByHash.appendValuesTo(groupId, count, pageBuilder);
+            pageBuilder.declarePositions(count);
+            groupId += count;
         }
         // More memory released
         assertThat(groupByHash.getEstimatedSize()).isLessThan(memoryUsageAfterFirstRelease);
+        BlockAssertions.assertBlockEquals(type, pageBuilder.build().getBlock(0), valuesBlock);
     }
 
     @Test

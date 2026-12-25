@@ -102,11 +102,19 @@ public interface GroupByHash
 
     int getGroupCount();
 
-    void appendValuesTo(int groupId, PageBuilder pageBuilder);
+    default void appendValuesTo(int groupId, PageBuilder pageBuilder)
+    {
+        appendValuesTo(groupId, 1, pageBuilder);
+    }
 
     /**
-     * Signals that no more entries will be inserted, and that only calls to {@link GroupByHash#appendValuesTo(int, PageBuilder)}
-     * with sequential groupId values will be observed after this point, allowing the implementation to potentially
+     * Appends the values of {@code count} consecutive groups.
+     */
+    void appendValuesTo(int startGroupId, int count, PageBuilder pageBuilder);
+
+    /**
+     * Signals that no more entries will be inserted, and that only calls to {@link GroupByHash#appendValuesTo(int, int, PageBuilder)}
+     * or its form for one group, with sequential groupId values, will be observed after this point, allowing the implementation to potentially
      * release memory associated with structures required for inserts or associated with values that have already been
      * output.
      */

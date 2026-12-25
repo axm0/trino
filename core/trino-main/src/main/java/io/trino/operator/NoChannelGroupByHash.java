@@ -51,7 +51,7 @@ public class NoChannelGroupByHash
     }
 
     @Override
-    public void appendValuesTo(int groupId, PageBuilder pageBuilder)
+    public void appendValuesTo(int startGroupId, int count, PageBuilder pageBuilder)
     {
         throw new UnsupportedOperationException("NoChannelGroupByHash does not support appendValuesTo");
     }

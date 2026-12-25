@@ -160,13 +160,13 @@ public class FlatGroupByHash
     }
 
     @Override
-    public void appendValuesTo(int groupId, PageBuilder pageBuilder)
+    public void appendValuesTo(int startGroupId, int count, PageBuilder pageBuilder)
     {
         BlockBuilder[] blockBuilders = currentBlockBuilders;
         for (int i = 0; i < blockBuilders.length; i++) {
             blockBuilders[i] = pageBuilder.getBlockBuilder(i);
         }
-        flatHash.appendTo(groupId, blockBuilders);
+        flatHash.appendTo(startGroupId, count, blockBuilders);
     }
 
     @Override

@@ -47,20 +47,23 @@ import io.trino.spi.type.Type;
 import io.trino.sql.planner.plan.AggregationNode.Step;
 import it.unimi.dsi.fastutil.ints.AbstractIntIterator;
 import it.unimi.dsi.fastutil.ints.IntIterator;
-import it.unimi.dsi.fastutil.ints.IntIterators;
 
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterators.limit;
 import static io.trino.SystemSessionProperties.isFlatAggregationStateEnabled;
 import static io.trino.SystemSessionProperties.isFusedAggregationUpdateEnabled;
 import static io.trino.operator.GroupByHash.createGroupByHash;
+import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static java.lang.Math.clamp;
+import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.util.Collections.nCopies;
 import static java.util.Objects.requireNonNull;
@@ -74,6 +77,10 @@ public class InMemoryHashAggregationBuilder
     // shorter strips spend more on calls per aggregation, longer ones push wide rows out of cache
     @VisibleForTesting
     public static final int STATE_ROWS_STRIP_POSITIONS = 512;
+    // most groups written to a page at a time
+    private static final int MAX_OUTPUT_RANGE_GROUPS = 256;
+    // most variable width keys written to a page before checking whether it is full
+    private static final int MAX_VARIABLE_WIDTH_KEYS = 16;
 
     private final int[] groupByChannels;
     private final GroupByHash groupByHash;
@@ -439,12 +446,12 @@ public class InMemoryHashAggregationBuilder
         // Only incrementally release memory while producing output for final aggregations, since partial aggregations
         // have a fixed memory limit and can be expected to fully flush and release their output quickly
         boolean releaseMemoryOnOutput = !partial;
-        return buildResult(consecutiveGroupIds(), new PageBuilder(buildTypes()), false, releaseMemoryOnOutput);
+        return WorkProcessor.create(new ConsecutiveGroupsResult(new PageBuilder(buildTypes()), releaseMemoryOnOutput));
     }
 
     public WorkProcessor<Page> buildSpillResult()
     {
-        return buildResult(hashSortedGroupIds(), new PageBuilder(buildSpillTypes()), true, false);
+        return buildHashSortedResult(hashSortedGroupIds(), new PageBuilder(buildSpillTypes()));
     }
 
     public List<Type> buildSpillTypes()
@@ -499,8 +506,109 @@ public class InMemoryHashAggregationBuilder
         return groupByHash.getCapacity();
     }
 
-    private WorkProcessor<Page> buildResult(IntIterator groupIds, PageBuilder pageBuilder, boolean appendRawHash, boolean releaseMemoryOnOutput)
+    /**
+     * Writes the groups in the order of their ids, a range of groups at a time: the keys of the range, then its results
+     * of each aggregation. Keys and results that vary in size, such as strings and arrays, can grow from a few bytes to
+     * megabytes within a range, so they are written first and in small steps, and the range ends at the step that fills
+     * the page. A step is one group if any result varies in size, and otherwise {@link #MAX_VARIABLE_WIDTH_KEYS} keys.
+     * The variable width data of a page exceeds the limit by no more than one step.
+     */
+    private class ConsecutiveGroupsResult
+            implements WorkProcessor.Process<Page>
     {
+        private final PageBuilder pageBuilder;
+        private final boolean releaseMemoryOnOutput;
+        private final int groupCount = groupByHash.getGroupCount();
+        private final boolean variableWidthKeys = groupByOutputTypes.stream().anyMatch(Type::isFlatVariableWidth);
+        // indexes of the aggregators
+        private final int[] variableWidthResults;
+        private final int[] fixedWidthResults;
+
+        private int nextGroupId;
+
+        public ConsecutiveGroupsResult(PageBuilder pageBuilder, boolean releaseMemoryOnOutput)
+        {
+            this.pageBuilder = requireNonNull(pageBuilder, "pageBuilder is null");
+            this.releaseMemoryOnOutput = releaseMemoryOnOutput;
+            this.variableWidthResults = IntStream.range(0, groupedAggregators.size())
+                    .filter(i -> groupedAggregators.get(i).getType().isFlatVariableWidth())
+                    .toArray();
+            this.fixedWidthResults = IntStream.range(0, groupedAggregators.size())
+                    .filter(i -> !groupedAggregators.get(i).getType().isFlatVariableWidth())
+                    .toArray();
+        }
+
+        @Override
+        public ProcessState<Page> process()
+        {
+            if (nextGroupId == groupCount) {
+                return ProcessState.finished();
+            }
+
+            pageBuilder.reset();
+
+            while (!pageBuilder.isFull() && nextGroupId < groupCount) {
+                int count = appendVariableWidthColumns(min(calculateRangeSize(pageBuilder), groupCount - nextGroupId));
+                if (!variableWidthKeys) {
+                    groupByHash.appendValuesTo(nextGroupId, count, pageBuilder);
+                }
+                for (int i : fixedWidthResults) {
+                    groupedAggregators.get(i).evaluate(nextGroupId, count, pageBuilder.getBlockBuilder(groupByChannels.length + i));
+                }
+                pageBuilder.declarePositions(count);
+                nextGroupId += count;
+            }
+
+            // Update memory usage after producing each page of output
+            if (releaseMemoryOnOutput) {
+                updateMemory();
+            }
+
+            return ProcessState.ofResult(pageBuilder.build());
+        }
+
+        /**
+         * Writes the keys, if any of them has a variable width, and the variable width results. Returns the number of
+         * groups written, which is less than {@code maxCount} if they fill the page.
+         */
+        private int appendVariableWidthColumns(int maxCount)
+        {
+            if (!variableWidthKeys && variableWidthResults.length == 0) {
+                return maxCount;
+            }
+            int maxStep = variableWidthResults.length == 0 ? MAX_VARIABLE_WIDTH_KEYS : 1;
+            int count = 0;
+            while (count < maxCount && !pageBuilder.isFull()) {
+                int step = min(maxStep, maxCount - count);
+                if (variableWidthKeys) {
+                    groupByHash.appendValuesTo(nextGroupId + count, step, pageBuilder);
+                }
+                for (int i : variableWidthResults) {
+                    groupedAggregators.get(i).evaluate(nextGroupId + count, pageBuilder.getBlockBuilder(groupByChannels.length + i));
+                }
+                count += step;
+            }
+            return count;
+        }
+    }
+
+    /**
+     * The number of groups to add next to a page that is not full: at most half of what fits if they are as large as the
+     * groups already in the page, so that a page of similar groups ends at the group that fills it.
+     */
+    private static int calculateRangeSize(PageBuilder pageBuilder)
+    {
+        if (pageBuilder.isEmpty()) {
+            return 1;
+        }
+        long sizeInBytes = pageBuilder.getSizeInBytes();
+        long averageGroupBytes = max(1, sizeInBytes / pageBuilder.getPositionCount());
+        return clamp((DEFAULT_MAX_PAGE_SIZE_IN_BYTES - sizeInBytes) / 2 / averageGroupBytes, 1, MAX_OUTPUT_RANGE_GROUPS);
+    }
+
+    private WorkProcessor<Page> buildHashSortedResult(IntIterator groupIds, PageBuilder pageBuilder)
+    {
+        BlockBuilder[] aggregationOutputs = new BlockBuilder[groupedAggregators.size()];
         int rawHashIndex = groupByChannels.length + groupedAggregators.size();
         return WorkProcessor.create(() -> {
             if (!groupIds.hasNext()) {
@@ -508,6 +616,10 @@ public class InMemoryHashAggregationBuilder
             }
 
             pageBuilder.reset();
+            for (int i = 0; i < aggregationOutputs.length; i++) {
+                aggregationOutputs[i] = pageBuilder.getBlockBuilder(groupByChannels.length + i);
+            }
+            BlockBuilder rawHashOutput = pageBuilder.getBlockBuilder(rawHashIndex);
 
             while (!pageBuilder.isFull() && groupIds.hasNext()) {
                 int groupId = groupIds.nextInt();
@@ -515,20 +627,11 @@ public class InMemoryHashAggregationBuilder
                 groupByHash.appendValuesTo(groupId, pageBuilder);
 
                 pageBuilder.declarePosition();
-                for (int i = 0; i < groupedAggregators.size(); i++) {
-                    GroupedAggregator groupedAggregator = groupedAggregators.get(i);
-                    BlockBuilder output = pageBuilder.getBlockBuilder(groupByChannels.length + i);
-                    groupedAggregator.evaluate(groupId, output);
+                for (int i = 0; i < aggregationOutputs.length; i++) {
+                    groupedAggregators.get(i).evaluate(groupId, aggregationOutputs[i]);
                 }
 
-                if (appendRawHash) {
-                    BIGINT.writeLong(pageBuilder.getBlockBuilder(rawHashIndex), groupByHash.getRawHash(groupId));
-                }
-            }
-
-            // Update memory usage after producing each page of output
-            if (releaseMemoryOnOutput) {
-                updateMemory();
+                BIGINT.writeLong(rawHashOutput, groupByHash.getRawHash(groupId));
             }
 
             return ProcessState.ofResult(pageBuilder.build());
@@ -542,11 +645,6 @@ public class InMemoryHashAggregationBuilder
             types.add(groupedAggregator.getType());
         }
         return types;
-    }
-
-    private IntIterator consecutiveGroupIds()
-    {
-        return IntIterators.fromTo(0, groupByHash.getGroupCount());
     }
 
     private IntIterator hashSortedGroupIds()
