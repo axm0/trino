@@ -58,6 +58,15 @@ public class ShortColumnAdapter
     }
 
     @Override
+    public void copyScatteredValues(short[] source, int sourceIndex, short[] destination, int destinationIndex, long validBits, int length)
+    {
+        for (int i = 0; i < length; i++) {
+            destination[destinationIndex + i] = source[sourceIndex];
+            sourceIndex += (int) (validBits >>> i) & 1;
+        }
+    }
+
+    @Override
     public void decodeDictionaryIds(short[] values, int offset, int length, int[] ids, short[] dictionary)
     {
         for (int i = 0; i < length; i++) {

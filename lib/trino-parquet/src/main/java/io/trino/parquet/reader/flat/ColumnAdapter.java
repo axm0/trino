@@ -39,6 +39,13 @@ public interface ColumnAdapter<BufferType>
 
     void copyValues(BufferType source, int sourceIndex, BufferType destination, int destinationIndex, int length);
 
+    /// Expands packed values to `length` positions, whose validity is in the low bits of `validBits`. A null position
+    /// gets the next packed value, so trailing nulls read one element after the last non-null value.
+    ///
+    /// This works on a validity word at a time because columns of many types share the loop of `unpackNullValues`, where
+    /// the JIT cannot inline a call per value.
+    void copyScatteredValues(BufferType source, int sourceIndex, BufferType destination, int destinationIndex, long validBits, int length);
+
     /// Creates a block from values and a validity bitmap using the [io.trino.spi.block.Bitmap] encoding.
     Block createNullableBlock(long[] valueIsValid, BufferType values);
 
@@ -58,7 +65,7 @@ public interface ColumnAdapter<BufferType>
     default void unpackNullValues(BufferType source, BufferType destination, long[] valueIsValid, int destOffset, int nonNullCount, int totalValuesCount)
     {
         // Benchmarking shows scalar copying is faster once a validity word contains this many short runs.
-        int scalarCopyTransitionThreshold = 12;
+        int scalarCopyTransitionThreshold = 8;
         int srcOffset = 0;
         int endOffset = destOffset + totalValuesCount;
         while (srcOffset < nonNullCount && destOffset < endOffset) {
@@ -75,13 +82,9 @@ public interface ColumnAdapter<BufferType>
                 continue;
             }
             if (countTransitions(validBits, bitsInWord) >= scalarCopyTransitionThreshold) {
-                int endOffsetInWord = destOffset + bitsInWord;
-                while (destOffset < endOffsetInWord) {
-                    copyValue(source, srcOffset, destination, destOffset);
-                    srcOffset += (int) (validBits & 1);
-                    destOffset++;
-                    validBits >>>= 1;
-                }
+                copyScatteredValues(source, srcOffset, destination, destOffset, validBits, bitsInWord);
+                srcOffset += Long.bitCount(validBits);
+                destOffset += bitsInWord;
                 continue;
             }
 

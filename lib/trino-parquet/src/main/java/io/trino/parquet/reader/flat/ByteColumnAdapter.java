@@ -58,6 +58,15 @@ public class ByteColumnAdapter
     }
 
     @Override
+    public void copyScatteredValues(byte[] source, int sourceIndex, byte[] destination, int destinationIndex, long validBits, int length)
+    {
+        for (int i = 0; i < length; i++) {
+            destination[destinationIndex + i] = source[sourceIndex];
+            sourceIndex += (int) (validBits >>> i) & 1;
+        }
+    }
+
+    @Override
     public void decodeDictionaryIds(byte[] values, int offset, int length, int[] ids, byte[] dictionary)
     {
         for (int i = 0; i < length; i++) {

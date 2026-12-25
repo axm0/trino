@@ -58,6 +58,15 @@ public class LongColumnAdapter
     }
 
     @Override
+    public void copyScatteredValues(long[] source, int sourceIndex, long[] destination, int destinationIndex, long validBits, int length)
+    {
+        for (int i = 0; i < length; i++) {
+            destination[destinationIndex + i] = source[sourceIndex];
+            sourceIndex += (int) (validBits >>> i) & 1;
+        }
+    }
+
+    @Override
     public void decodeDictionaryIds(long[] values, int offset, int length, int[] ids, long[] dictionary)
     {
         for (int i = 0; i < length; i++) {

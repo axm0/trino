@@ -58,6 +58,16 @@ public class Int128ColumnAdapter
     }
 
     @Override
+    public void copyScatteredValues(long[] source, int sourceIndex, long[] destination, int destinationIndex, long validBits, int length)
+    {
+        for (int i = 0; i < length; i++) {
+            destination[(destinationIndex + i) * 2] = source[sourceIndex * 2];
+            destination[((destinationIndex + i) * 2) + 1] = source[(sourceIndex * 2) + 1];
+            sourceIndex += (int) (validBits >>> i) & 1;
+        }
+    }
+
+    @Override
     public void decodeDictionaryIds(long[] values, int offset, int length, int[] ids, long[] dictionary)
     {
         for (int i = 0; i < length; i++) {
