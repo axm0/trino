@@ -16,12 +16,14 @@ package io.trino.operator;
 import com.google.common.annotations.VisibleForTesting;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
-import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
-import io.trino.spi.type.BigintType;
+import io.trino.spi.block.ValueBlock;
+import io.trino.spi.type.AbstractLongType;
+import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.Type;
 
 import java.util.Arrays;
 
@@ -29,39 +31,28 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static io.airlift.slice.SizeOf.instanceSize;
-import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
-import static io.trino.spi.StandardErrorCode.GENERIC_INSUFFICIENT_RESOURCES;
 import static io.trino.spi.type.BigintType.BIGINT;
-import static it.unimi.dsi.fastutil.HashCommon.arraySize;
-import static it.unimi.dsi.fastutil.HashCommon.murmurHash3;
+import static io.trino.spi.type.DateType.DATE;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TinyintType.TINYINT;
 import static java.lang.Math.min;
-import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 
-public class BigintGroupByHash
+/**
+ * Groups by a single integer key held in a Java long: a bigint, integer, smallint, tinyint, date, or short decimal.
+ */
+public class LongGroupByHash
         implements GroupByHash
 {
-    private static final int INSTANCE_SIZE = instanceSize(BigintGroupByHash.class);
+    private static final int INSTANCE_SIZE = instanceSize(LongGroupByHash.class);
     private static final int BATCH_SIZE = 1024;
 
-    private static final float FILL_RATIO = 0.75f;
+    private final Type type;
+    // the keys and their group ids, in the layout for the width of the type
+    private final GroupKeyTable table;
 
-    private int hashCapacity;
-    private int maxFill;
-    private int mask;
-
-    // the hash table from values to groupIds
-    private long[] values;
-    private int[] groupIds;
-
-    // groupId for the null value
-    private int nullGroupId = -1;
-
-    // reverse index from the groupId back to the value
-    private long[] valuesByGroupId;
-
-    private int nextGroupId;
     private DictionaryLookBack dictionaryLookBack;
 
     // reserve enough memory before rehash
@@ -69,48 +60,50 @@ public class BigintGroupByHash
     private long preallocatedMemoryInBytes;
     private long currentPageSizeInBytes;
 
-    public BigintGroupByHash(int expectedSize, UpdateMemory updateMemory)
+    public LongGroupByHash(Type type, int expectedSize, UpdateMemory updateMemory)
     {
-        checkArgument(expectedSize > 0, "expectedSize must be greater than zero");
-
-        hashCapacity = arraySize(expectedSize, FILL_RATIO);
-
-        maxFill = calculateMaxFill(hashCapacity);
-        mask = hashCapacity - 1;
-        values = new long[hashCapacity];
-        groupIds = new int[hashCapacity];
-        Arrays.fill(groupIds, -1);
-
-        valuesByGroupId = new long[maxFill];
+        this.type = requireNonNull(type, "type is null");
+        checkArgument(isSupportedType(type), "Unsupported type: %s", type);
+        table = is64BitType(type) ? new LongKeyTable(expectedSize) : new IntKeyTable(expectedSize);
 
         // This interface is used for actively reserving memory (push model) for rehash.
         // The caller can also query memory usage on this object (pull model)
         this.updateMemory = requireNonNull(updateMemory, "updateMemory is null");
     }
 
-    private BigintGroupByHash(BigintGroupByHash other)
+    private LongGroupByHash(LongGroupByHash other)
     {
-        hashCapacity = other.hashCapacity;
-        maxFill = other.maxFill;
-        mask = other.mask;
-        values = Arrays.copyOf(other.values, other.values.length);
-        groupIds = Arrays.copyOf(other.groupIds, other.groupIds.length);
-        nullGroupId = other.nullGroupId;
-        valuesByGroupId = Arrays.copyOf(other.valuesByGroupId, other.valuesByGroupId.length);
-        nextGroupId = other.nextGroupId;
+        type = other.type;
+        table = other.table.copy();
         dictionaryLookBack = other.dictionaryLookBack == null ? null : other.dictionaryLookBack.copy();
         updateMemory = other.updateMemory;
         preallocatedMemoryInBytes = other.preallocatedMemoryInBytes;
         currentPageSizeInBytes = other.currentPageSizeInBytes;
     }
 
+    /**
+     * Only types whose values are the same exactly when their longs are equal, and whose hash is {@link AbstractLongType#hash}.
+     */
+    static boolean isSupportedType(Type type)
+    {
+        return type.equals(BIGINT) ||
+                type.equals(INTEGER) ||
+                type.equals(SMALLINT) ||
+                type.equals(TINYINT) ||
+                type.equals(DATE) ||
+                (type instanceof DecimalType decimalType && decimalType.isShort());
+    }
+
+    private static boolean is64BitType(Type type)
+    {
+        return type.equals(BIGINT) || type instanceof DecimalType;
+    }
+
     @Override
     public long getEstimatedSize()
     {
         return INSTANCE_SIZE +
-                sizeOf(groupIds) +
-                sizeOf(values) +
-                sizeOf(valuesByGroupId) +
+                table.getRetainedSizeInBytes() +
                 getDictionaryLookBackSizeInBytes() +
                 preallocatedMemoryInBytes;
     }
@@ -124,12 +117,15 @@ public class BigintGroupByHash
     @Override
     public int getGroupCount()
     {
-        return nextGroupId;
+        return table.getGroupCount();
     }
 
     @Override
     public void startReleasingOutput()
     {
+        checkNotReleasingOutput();
+        // output reads only the key of each group
+        table.releaseSlots();
         dictionaryLookBack = null;
         currentPageSizeInBytes = 0;
         // a rehash refused after the final insert leaves a reservation, and output never grows the hash
@@ -141,110 +137,73 @@ public class BigintGroupByHash
     {
         checkArgument(groupId >= 0, "groupId is negative");
         BlockBuilder blockBuilder = pageBuilder.getBlockBuilder(0);
-        if (groupId == nullGroupId) {
+        if (groupId == table.getNullGroupId()) {
             blockBuilder.appendNull();
         }
         else {
-            BIGINT.writeLong(blockBuilder, valuesByGroupId[groupId]);
+            type.writeLong(blockBuilder, table.getKey(groupId));
         }
     }
 
     @Override
     public Work<?> addPage(Page page)
     {
+        checkNotReleasingOutput();
         currentPageSizeInBytes = page.getRetainedSizeInBytes();
-        Block block = page.getBlock(0);
-        if (block instanceof RunLengthEncodedBlock rleBlock) {
-            return new AddRunLengthEncodedPageWork(rleBlock);
-        }
-        if (block instanceof DictionaryBlock dictionaryBlock) {
-            return new AddDictionaryPageWork(dictionaryBlock);
-        }
-
-        return new AddPageWork(block);
+        return switch (page.getBlock(0)) {
+            case RunLengthEncodedBlock rleBlock -> new AddRunLengthEncodedPageWork(rleBlock);
+            case DictionaryBlock dictionaryBlock -> new AddDictionaryPageWork(dictionaryBlock);
+            case ValueBlock valueBlock -> new AddPageWork(valueBlock);
+        };
     }
 
     @Override
     public Work<int[]> getGroupIds(Page page)
     {
+        checkNotReleasingOutput();
         // the page and the group ids it returns are reserved as part of a growth request
         currentPageSizeInBytes = page.getRetainedSizeInBytes() + sizeOfIntArray(page.getPositionCount());
-        Block block = page.getBlock(0);
-        if (block instanceof RunLengthEncodedBlock rleBlock) {
-            return new GetRunLengthEncodedGroupIdsWork(rleBlock);
-        }
-        if (block instanceof DictionaryBlock dictionaryBlock) {
-            return new GetDictionaryGroupIdsWork(dictionaryBlock);
-        }
-
-        return new GetGroupIdsWork(block);
+        return switch (page.getBlock(0)) {
+            case RunLengthEncodedBlock rleBlock -> new GetRunLengthEncodedGroupIdsWork(rleBlock);
+            case DictionaryBlock dictionaryBlock -> new GetDictionaryGroupIdsWork(dictionaryBlock);
+            case ValueBlock valueBlock -> new GetGroupIdsWork(valueBlock);
+        };
     }
 
     @Override
     public long getRawHash(int groupId)
     {
-        return BigintType.hash(valuesByGroupId[groupId]);
+        // every supported type has this hash code operator, and the null group has the value 0, which hashes to 0 as null does
+        return AbstractLongType.hash(table.getKey(groupId));
     }
 
     @VisibleForTesting
     @Override
     public int getCapacity()
     {
-        return hashCapacity;
+        return table.getCapacity();
     }
 
     @Override
     public GroupByHash copy()
     {
-        return new BigintGroupByHash(this);
+        return new LongGroupByHash(this);
+    }
+
+    private void checkNotReleasingOutput()
+    {
+        checkState(!table.isReleased(), "already releasing output");
     }
 
     private int putIfAbsent(int position, Block block)
     {
+        int groupId;
         if (block.isNull(position)) {
-            if (nullGroupId < 0) {
-                // set null group id
-                nullGroupId = nextGroupId++;
-
-                // increase capacity, if necessary
-                if (needRehash()) {
-                    tryRehash();
-                }
-            }
-
-            return nullGroupId;
+            groupId = table.putNullIfAbsent();
         }
-
-        long value = BIGINT.getLong(block, position);
-        int hashPosition = getHashPosition(value, mask);
-
-        // look for an empty slot or a slot containing this key
-        while (true) {
-            int groupId = groupIds[hashPosition];
-            if (groupId == -1) {
-                break;
-            }
-
-            if (value == values[hashPosition]) {
-                return groupId;
-            }
-
-            // increment position and mask to handle wrap around
-            hashPosition = (hashPosition + 1) & mask;
+        else {
+            groupId = table.putIfAbsent(type.getLong(block, position));
         }
-
-        return addNewGroup(hashPosition, value);
-    }
-
-    private int addNewGroup(int hashPosition, long value)
-    {
-        // record group id in hash
-        int groupId = nextGroupId++;
-
-        values[hashPosition] = value;
-        valuesByGroupId[groupId] = value;
-        groupIds[hashPosition] = groupId;
-
         // increase capacity, if necessary
         if (needRehash()) {
             tryRehash();
@@ -254,50 +213,15 @@ public class BigintGroupByHash
 
     private boolean tryRehash()
     {
-        long newCapacityLong = hashCapacity * 2L;
-        if (newCapacityLong > Integer.MAX_VALUE) {
-            throw new TrinoException(GENERIC_INSUFFICIENT_RESOURCES, "Size of hash table cannot exceed 1 billion entries");
-        }
-        int newCapacity = toIntExact(newCapacityLong);
-
         // An estimate of how much extra memory is needed before we can go ahead and expand the hash table.
-        // This includes the new capacity for values, groupIds, and valuesByGroupId as well as the page in progress plus the group ids it returns
-        preallocatedMemoryInBytes = newCapacity * (long) (Long.BYTES + Integer.BYTES) + ((long) calculateMaxFill(newCapacity)) * Long.BYTES + currentPageSizeInBytes;
+        // This includes the arrays of the larger table as well as the page in progress plus the group ids it returns
+        preallocatedMemoryInBytes = table.getGrownSizeInBytes() + currentPageSizeInBytes;
         if (!updateMemory.update()) {
             // reserved memory but has exceeded the limit
             return false;
         }
 
-        int newMask = newCapacity - 1;
-        long[] newValues = new long[newCapacity];
-        int[] newGroupIds = new int[newCapacity];
-        Arrays.fill(newGroupIds, -1);
-
-        for (int i = 0; i < values.length; i++) {
-            int groupId = groupIds[i];
-
-            if (groupId != -1) {
-                long value = values[i];
-                int hashPosition = getHashPosition(value, newMask);
-
-                // find an empty slot for the address
-                while (newGroupIds[hashPosition] != -1) {
-                    hashPosition = (hashPosition + 1) & newMask;
-                }
-
-                // record the mapping
-                newValues[hashPosition] = value;
-                newGroupIds[hashPosition] = groupId;
-            }
-        }
-
-        mask = newMask;
-        hashCapacity = newCapacity;
-        maxFill = calculateMaxFill(hashCapacity);
-        values = newValues;
-        groupIds = newGroupIds;
-
-        this.valuesByGroupId = Arrays.copyOf(valuesByGroupId, maxFill);
+        table.grow();
 
         preallocatedMemoryInBytes = 0;
         // release temporary memory reservation
@@ -307,23 +231,7 @@ public class BigintGroupByHash
 
     private boolean needRehash()
     {
-        return nextGroupId >= maxFill;
-    }
-
-    private static int getHashPosition(long rawHash, int mask)
-    {
-        return (int) (murmurHash3(rawHash) & mask);
-    }
-
-    private static int calculateMaxFill(int hashSize)
-    {
-        checkArgument(hashSize > 0, "hashSize must be greater than 0");
-        int maxFill = (int) Math.ceil(hashSize * FILL_RATIO);
-        if (maxFill == hashSize) {
-            maxFill--;
-        }
-        checkArgument(hashSize > maxFill, "hashSize must be larger than maxFill");
-        return maxFill;
+        return table.getAvailableGroups() <= 0;
     }
 
     private void updateDictionaryLookBack(Block dictionary)
@@ -350,11 +258,11 @@ public class BigintGroupByHash
     class AddPageWork
             implements Work<Void>
     {
-        private final Block block;
+        private final ValueBlock block;
 
         private int lastPosition;
 
-        public AddPageWork(Block block)
+        public AddPageWork(ValueBlock block)
         {
             this.block = requireNonNull(block, "block is null");
         }
@@ -372,9 +280,7 @@ public class BigintGroupByHash
                     return false;
                 }
 
-                for (int i = lastPosition; i < lastPosition + batchSize; i++) {
-                    putIfAbsent(i, block);
-                }
+                table.putIfAbsent(block, lastPosition, batchSize);
 
                 lastPosition += batchSize;
                 remainingPositions -= batchSize;
@@ -412,7 +318,7 @@ public class BigintGroupByHash
             int positionCount = block.getPositionCount();
             checkState(lastPosition <= positionCount, "position count out of bound");
 
-            // needRehash() == false indicates we have reached capacity boundary and a rehash is needed.
+            // needRehash() == true indicates we have reached capacity boundary and a rehash is needed.
             // We can only proceed if tryRehash() successfully did a rehash.
             if (needRehash() && !tryRehash()) {
                 return false;
@@ -457,7 +363,7 @@ public class BigintGroupByHash
                 return true;
             }
 
-            // needRehash() == false indicates we have reached capacity boundary and a rehash is needed.
+            // needRehash() == true indicates we have reached capacity boundary and a rehash is needed.
             // We can only proceed if tryRehash() successfully did a rehash.
             if (needRehash() && !tryRehash()) {
                 return false;
@@ -482,12 +388,12 @@ public class BigintGroupByHash
             implements Work<int[]>
     {
         private final int[] groupIds;
-        private final Block block;
+        private final ValueBlock block;
 
         private boolean finished;
         private int lastPosition;
 
-        public GetGroupIdsWork(Block block)
+        public GetGroupIdsWork(ValueBlock block)
         {
             this.block = requireNonNull(block, "block is null");
             this.groupIds = new int[block.getPositionCount()];
@@ -508,10 +414,7 @@ public class BigintGroupByHash
                     return false;
                 }
 
-                for (int i = lastPosition; i < lastPosition + batchSize; i++) {
-                    // output the group id for this row
-                    groupIds[i] = putIfAbsent(i, block);
-                }
+                table.putIfAbsent(block, lastPosition, batchSize, groupIds);
 
                 lastPosition += batchSize;
                 remainingPositions -= batchSize;
@@ -557,7 +460,7 @@ public class BigintGroupByHash
             checkState(lastPosition <= positionCount, "position count out of bound");
             checkState(!finished);
 
-            // needRehash() == false indicates we have reached capacity boundary and a rehash is needed.
+            // needRehash() == true indicates we have reached capacity boundary and a rehash is needed.
             // We can only proceed if tryRehash() successfully did a rehash.
             if (needRehash() && !tryRehash()) {
                 return false;
@@ -608,7 +511,7 @@ public class BigintGroupByHash
                 return true;
             }
 
-            // needRehash() == false indicates we have reached capacity boundary and a rehash is needed.
+            // needRehash() == true indicates we have reached capacity boundary and a rehash is needed.
             // We can only proceed if tryRehash() successfully did a rehash.
             if (needRehash() && !tryRehash()) {
                 return false;
@@ -635,12 +538,10 @@ public class BigintGroupByHash
 
     private boolean ensureHashTableSize(int batchSize)
     {
-        int positionCountUntilRehash = maxFill - nextGroupId;
-        while (positionCountUntilRehash < batchSize) {
+        while (table.getAvailableGroups() < batchSize) {
             if (!tryRehash()) {
                 return false;
             }
-            positionCountUntilRehash = maxFill - nextGroupId;
         }
         return true;
     }

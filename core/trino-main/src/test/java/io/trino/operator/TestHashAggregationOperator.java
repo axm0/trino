@@ -120,6 +120,7 @@ import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
 import static io.trino.spi.connector.SortOrder.DESC_NULLS_LAST;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
@@ -611,6 +612,7 @@ public class TestHashAggregationOperator
     {
         testMemoryReservationYield(VARCHAR);
         testMemoryReservationYield(BIGINT);
+        testMemoryReservationYield(DATE);
     }
 
     private void testMemoryReservationYield(Type type)
@@ -781,8 +783,8 @@ public class TestHashAggregationOperator
     {
         // estimate the number of entries required to create 1.5 pages of results
         // See InMemoryHashAggregationBuilder.buildTypes()
-        int fixedWidthSize = SIZE_OF_LONG + SIZE_OF_LONG +  // Used by BigintGroupByHash, see BigintGroupByHash.TYPES_WITH_RAW_HASH
-                SIZE_OF_LONG + SIZE_OF_DOUBLE;              // Used by COUNT and LONG_AVERAGE aggregators;
+        int fixedWidthSize = SIZE_OF_LONG +     // Used by LongGroupByHash
+                SIZE_OF_LONG + SIZE_OF_DOUBLE;  // Used by COUNT and LONG_AVERAGE aggregators
         int multiSlicePositionCount = (int) (1.5 * PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES / fixedWidthSize);
 
         List<Integer> hashChannels = Ints.asList(1);

@@ -20,33 +20,44 @@ import io.trino.block.BlockAssertions;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.ValueBlock;
 import io.trino.spi.block.VariableWidthBlock;
-import io.trino.spi.type.BigintType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.testing.TestingSession;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
+import static io.trino.block.BlockAssertions.createIntsBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createStringSequenceBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.operator.GroupByHash.createGroupByHash;
 import static io.trino.operator.GroupByHash.shouldCacheHashValue;
+import static io.trino.operator.InterpretedHashGenerator.createPagePrefixHashGenerator;
 import static io.trino.operator.UpdateMemory.NOOP;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DateType.DATE;
+import static io.trino.spi.type.DecimalType.createDecimalType;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -56,14 +67,14 @@ public class TestGroupByHash
 {
     private static final int MAX_GROUP_ID = 500;
     private static final Session TEST_SESSION = TestingSession.testSessionBuilder().build();
-    private static final int BIGINT_EXPECTED_REHASH = 20;
+    private static final int LONG_EXPECTED_REHASH = 20;
     // the first rehash moves from the initial capacity to 2048, which has room for a batch of 1024, and the last one moves
     // to 2048 * 1024, which is 1 initial rehash + 10 additional rehashes
     private static final int VARCHAR_EXPECTED_REHASH = 11;
 
     private enum GroupByHashType
     {
-        BIGINT, FLAT;
+        LONG, FLAT;
 
         public GroupByHash createGroupByHash()
         {
@@ -73,9 +84,9 @@ public class TestGroupByHash
         public GroupByHash createGroupByHash(int expectedSize, UpdateMemory updateMemory)
         {
             return switch (this) {
-                case BIGINT -> new BigintGroupByHash(expectedSize, updateMemory);
+                case LONG -> new LongGroupByHash(BIGINT, expectedSize, updateMemory);
                 case FLAT -> new FlatGroupByHash(
-                        ImmutableList.of(BigintType.BIGINT),
+                        ImmutableList.of(BIGINT),
                         false,
                         expectedSize,
                         true,
@@ -129,7 +140,7 @@ public class TestGroupByHash
                 assertThat(work).isInstanceOf(FlatGroupByHash.GetRunLengthEncodedGroupIdsWork.class);
             }
             else {
-                assertThat(work).isInstanceOf(BigintGroupByHash.GetRunLengthEncodedGroupIdsWork.class);
+                assertThat(work).isInstanceOf(LongGroupByHash.GetRunLengthEncodedGroupIdsWork.class);
             }
             work.process();
             int[] groupIds = work.getResult();
@@ -262,6 +273,96 @@ public class TestGroupByHash
     }
 
     @Test
+    public void testLongKeyTypes()
+    {
+        assertLongKeyType(BIGINT, Long.MIN_VALUE, Long.MAX_VALUE);
+        assertLongKeyType(INTEGER, Integer.MIN_VALUE, Integer.MAX_VALUE);
+        assertLongKeyType(DATE, Integer.MIN_VALUE, Integer.MAX_VALUE);
+        assertLongKeyType(SMALLINT, Short.MIN_VALUE, Short.MAX_VALUE);
+        assertLongKeyType(TINYINT, Byte.MIN_VALUE, Byte.MAX_VALUE);
+        assertLongKeyType(createDecimalType(18, 2), -999_999_999_999_999_999L, 999_999_999_999_999_999L);
+    }
+
+    private static void assertLongKeyType(Type type, long minValue, long maxValue)
+    {
+        Set<Long> values = new LinkedHashSet<>(List.of(0L, minValue, maxValue));
+        for (long i = 1; i <= 2_000; i++) {
+            // multiples of 2^40 differ only in bits that a weak hash ignores
+            LongStream.of(i, -i, i << 40)
+                    .filter(value -> value >= minValue && value <= maxValue)
+                    .forEach(values::add);
+        }
+        BlockBuilder blockBuilder = type.createBlockBuilder(null, values.size() + 2);
+        // the keys are regions of larger blocks, so they do not start at the beginning of the array
+        type.writeLong(blockBuilder, maxValue);
+        values.forEach(value -> type.writeLong(blockBuilder, value));
+        ValueBlock nonNullKeys = blockBuilder.buildValueBlock().getRegion(1, values.size());
+        assertThat(nonNullKeys.getValidityBitmap()).isEmpty();
+        // null is a different group than zero
+        blockBuilder.appendNull();
+        Block keys = blockBuilder.build().getRegion(1, values.size() + 1);
+        int keyCount = keys.getPositionCount();
+        int[] expectedGroupIds = IntStream.range(0, keyCount).toArray();
+
+        GroupByHash groupByHash = createLongGroupByHash(type);
+
+        // group ids are assigned in the order the keys are first seen, and do not change as the table grows
+        int half = keyCount / 2;
+        assertThat(getGroupIds(groupByHash, new Page(keys.getRegion(0, half)))).isEqualTo(Arrays.copyOf(expectedGroupIds, half));
+        int initialCapacity = groupByHash.getCapacity();
+        GroupByHash copy = groupByHash.copy();
+        assertThat(getGroupIds(groupByHash, new Page(keys.getRegion(half, keyCount - half)))).isEqualTo(Arrays.copyOfRange(expectedGroupIds, half, keyCount));
+        assertThat(getGroupIds(groupByHash, new Page(keys))).isEqualTo(expectedGroupIds);
+        // a page is read in batches, and tinyint has too few keys to fill one without repeating them
+        int[] repeatedKeys = IntStream.range(0, 3_000).map(position -> position % keyCount).toArray();
+        assertThat(getGroupIds(groupByHash, new Page(keys.copyPositions(repeatedKeys, 0, repeatedKeys.length)))).isEqualTo(repeatedKeys);
+        assertThat(groupByHash.getGroupCount()).isEqualTo(keyCount);
+
+        // adding a page has its own loops, and so does a block without nulls
+        GroupByHash added = createLongGroupByHash(type);
+        assertThat(added.addPage(new Page(nonNullKeys.getRegion(0, half))).process()).isTrue();
+        assertThat(added.addPage(new Page(keys)).process()).isTrue();
+        assertThat(added.addPage(new Page(nonNullKeys)).process()).isTrue();
+        assertThat(added.getGroupCount()).isEqualTo(keyCount);
+        assertThat(getGroupIds(added, new Page(nonNullKeys))).isEqualTo(Arrays.copyOf(expectedGroupIds, keyCount - 1));
+        assertThat(getGroupIds(added, new Page(keys))).isEqualTo(expectedGroupIds);
+
+        // the copy has only the groups that existed when it was made
+        assertThat(copy.getGroupCount()).isEqualTo(half);
+        assertThat(copy.getCapacity()).isEqualTo(initialCapacity);
+        assertThat(getGroupIds(copy, new Page(DictionaryBlock.create(keyCount, keys, expectedGroupIds)))).isEqualTo(expectedGroupIds);
+
+        // the hash must match the one used to partition and to merge spilled groups
+        InterpretedHashGenerator hashGenerator = createPagePrefixHashGenerator(ImmutableList.of(type), new NullSafeHashCompiler(new TypeOperators()));
+        for (int groupId = 0; groupId < keyCount; groupId++) {
+            assertThat(groupByHash.getRawHash(groupId)).isEqualTo(hashGenerator.hashPosition(groupId, new Page(keys)));
+        }
+
+        long sizeBeforeOutput = groupByHash.getEstimatedSize();
+        groupByHash.startReleasingOutput();
+        assertThat(groupByHash.getEstimatedSize()).isLessThan(sizeBeforeOutput);
+        assertThatThrownBy(() -> groupByHash.addPage(new Page(keys)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("already releasing output");
+
+        PageBuilder pageBuilder = new PageBuilder(ImmutableList.of(type));
+        for (int groupId = 0; groupId < keyCount; groupId++) {
+            pageBuilder.declarePosition();
+            groupByHash.appendValuesTo(groupId, pageBuilder);
+        }
+        Block output = pageBuilder.build().getBlock(0);
+        assertThat(output).isInstanceOf(keys.getClass());
+        BlockAssertions.assertBlockEquals(type, output, keys);
+    }
+
+    private static GroupByHash createLongGroupByHash(Type type)
+    {
+        GroupByHash groupByHash = createGroupByHash(TEST_SESSION, ImmutableList.of(type), false, 1, new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators())), NOOP);
+        assertThat(groupByHash).isInstanceOf(LongGroupByHash.class);
+        return groupByHash;
+    }
+
+    @Test
     public void testForceRehash()
     {
         for (GroupByHashType groupByHashType : GroupByHashType.values()) {
@@ -317,7 +418,7 @@ public class TestGroupByHash
         groupByHash.addPage(new Page(valuesBlock)).process();
 
         // assert we call update memory twice every time we rehash; the rehash count = log2(length / FILL_RATIO)
-        assertThat(rehashCount.get()).isEqualTo(2 * BIGINT_EXPECTED_REHASH);
+        assertThat(rehashCount.get()).isEqualTo(2 * LONG_EXPECTED_REHASH);
     }
 
     @Test
@@ -380,7 +481,8 @@ public class TestGroupByHash
         // Create a page with positionCount >> expected size of groupByHash
         int length = 1_000_000;
         testMemoryReservationYield(VARCHAR, createStringSequenceBlock(0, length), length, VARCHAR_EXPECTED_REHASH);
-        testMemoryReservationYield(BIGINT, createLongSequenceBlock(0, length), length, BIGINT_EXPECTED_REHASH);
+        testMemoryReservationYield(BIGINT, createLongSequenceBlock(0, length), length, LONG_EXPECTED_REHASH);
+        testMemoryReservationYield(INTEGER, createIntsBlock(IntStream.range(0, length).boxed().toList()), length, LONG_EXPECTED_REHASH);
     }
 
     private static void testMemoryReservationYield(Type type, Block valuesBlock, int length, int expectedRehash)
@@ -474,9 +576,11 @@ public class TestGroupByHash
     @Test
     public void testRefusedGrowthReleasedWithOutput()
     {
-        // FlatGroupByHash checks capacity before inserting, so only the bigint hash can finish a page after a refused growth
-        GroupByHash groupByHash = new BigintGroupByHash(1, () -> false);
+        // FlatGroupByHash checks capacity before inserting, so only the long hash can finish a page after a refused growth
+        GroupByHash groupByHash = new LongGroupByHash(BIGINT, 1, () -> false);
         long emptySize = groupByHash.getEstimatedSize();
+        GroupByHash neverGrown = new LongGroupByHash(BIGINT, 1, () -> false);
+        neverGrown.startReleasingOutput();
 
         // the first value reaches maxFill, which asks to grow and is refused, but the page is done
         Work<int[]> work = groupByHash.getGroupIds(new Page(RunLengthEncodedBlock.create(createLongsBlock(42L), 10_000)));
@@ -486,7 +590,7 @@ public class TestGroupByHash
 
         // a hash releasing its output no longer grows, so it is charged only for what it keeps
         groupByHash.startReleasingOutput();
-        assertThat(groupByHash.getEstimatedSize()).isEqualTo(emptySize);
+        assertThat(groupByHash.getEstimatedSize()).isEqualTo(neverGrown.getEstimatedSize());
     }
 
     @Test
@@ -808,11 +912,11 @@ public class TestGroupByHash
         Block bigintHugeDictionaryBlock = BlockAssertions.createLongDictionaryBlock(1, 500000, 66000); // Above Short.MAX_VALUE
 
         Page singleBigintPage = new Page(bigintBlock);
-        assertGroupByHashWork(singleBigintPage, ImmutableList.of(BIGINT), BigintGroupByHash.GetGroupIdsWork.class);
+        assertGroupByHashWork(singleBigintPage, ImmutableList.of(BIGINT), LongGroupByHash.GetGroupIdsWork.class);
         Page singleBigintDictionaryPage = new Page(bigintDictionaryBlock);
-        assertGroupByHashWork(singleBigintDictionaryPage, ImmutableList.of(BIGINT), BigintGroupByHash.GetDictionaryGroupIdsWork.class);
+        assertGroupByHashWork(singleBigintDictionaryPage, ImmutableList.of(BIGINT), LongGroupByHash.GetDictionaryGroupIdsWork.class);
         Page singleBigintRlePage = new Page(bigintRleBlock);
-        assertGroupByHashWork(singleBigintRlePage, ImmutableList.of(BIGINT), BigintGroupByHash.GetRunLengthEncodedGroupIdsWork.class);
+        assertGroupByHashWork(singleBigintRlePage, ImmutableList.of(BIGINT), LongGroupByHash.GetRunLengthEncodedGroupIdsWork.class);
         Page singleVarcharPage = new Page(varcharBlock);
         assertGroupByHashWork(singleVarcharPage, ImmutableList.of(VARCHAR), FlatGroupByHash.GetNonDictionaryGroupIdsWork.class);
         Page singleVarcharDictionaryPage = new Page(varcharDictionaryBlock);
