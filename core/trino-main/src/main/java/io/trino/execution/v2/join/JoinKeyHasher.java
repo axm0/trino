@@ -19,6 +19,7 @@ import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.FlatJoinKeyStrategy;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.type.AbstractLongType;
@@ -30,8 +31,10 @@ import java.util.List;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.execution.v2.join.JoinRowFormat.bigintValue;
+import static io.trino.execution.v2.join.JoinRowFormat.isIntKeyType;
 import static io.trino.execution.v2.join.JoinRowFormat.mix;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.TypeUtils.NULL_HASH_CODE;
 import static java.util.Objects.requireNonNull;
 
@@ -45,6 +48,7 @@ public final class JoinKeyHasher
     private final FlatJoinKeyStrategy keyStrategy;
     private final int keyCount;
     private final boolean bigintKey;
+    private final boolean intKey;
     private final boolean columnarKeyHash;
     private final boolean[] bigintColumn;
 
@@ -60,6 +64,7 @@ public final class JoinKeyHasher
         this.keyStrategy = requireNonNull(keyStrategy, "keyStrategy is null");
         this.keyCount = keyTypes.size();
         this.bigintKey = keyCount == 1 && keyTypes.getFirst().equals(BIGINT);
+        this.intKey = keyCount == 1 && isIntKeyType(keyTypes.getFirst());
         boolean columnar = true;
         boolean[] bigintColumns = new boolean[keyCount];
         for (int i = 0; i < keyCount; i++) {
@@ -88,6 +93,9 @@ public final class JoinKeyHasher
         if (bigintKey) {
             return mix(bigintValue(keyBlocks[0], position));
         }
+        if (intKey) {
+            return mix(INTEGER.getInt(keyBlocks[0], position));
+        }
         return mix(keyStrategy.hash(keyBlocks, position));
     }
 
@@ -95,7 +103,7 @@ public final class JoinKeyHasher
      * Writes the hash of the key at {@code offset + i} into {@code hashes[i]} for {@code i < count}, column by column.
      * Equal to {@link #hash} for every non-null key. For composite keys, null columns hash as
      * {@code NULL_HASH_CODE} so partially-null build keys spread deterministically across partitions;
-     * for a single BIGINT key, null slots get an unspecified value.
+     * for a single BIGINT, INTEGER or DATE key, null slots get an unspecified value.
      */
     public void hashKeys(Block[] keyBlocks, int offset, int count, long[] hashes)
     {
@@ -121,6 +129,32 @@ public final class JoinKeyHasher
             else {
                 for (int i = 0; i < count; i++) {
                     hashes[i] = mix(BIGINT.getLong(block, offset + i));
+                }
+            }
+            return;
+        }
+        if (intKey) {
+            Block block = keyBlocks[0];
+            checkArgument(offset >= 0 && count >= 0 && offset + count <= block.getPositionCount(), "invalid range [%s, %s) for length %s", offset, offset + count, block.getPositionCount());
+            if (block instanceof IntArrayBlock intArrayBlock) {
+                int[] rawValues = intArrayBlock.getRawValues();
+                int rawOffset = intArrayBlock.getRawValuesOffset() + offset;
+                for (int i = 0; i < count; i++) {
+                    hashes[i] = mix(rawValues[rawOffset + i]);
+                }
+            }
+            else if (block instanceof DictionaryBlock dictionaryBlock && dictionaryBlock.getDictionary() instanceof IntArrayBlock intDictionary) {
+                int[] rawValues = intDictionary.getRawValues();
+                int rawOffset = intDictionary.getRawValuesOffset();
+                int[] rawIds = dictionaryBlock.getRawIds();
+                int idsOffset = dictionaryBlock.getRawIdsOffset() + offset;
+                for (int i = 0; i < count; i++) {
+                    hashes[i] = mix(rawValues[rawOffset + rawIds[idsOffset + i]]);
+                }
+            }
+            else {
+                for (int i = 0; i < count; i++) {
+                    hashes[i] = mix(INTEGER.getInt(block, offset + i));
                 }
             }
             return;

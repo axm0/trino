@@ -32,7 +32,7 @@ public final class ProbeScratch
     public static final int BATCH_SIZE = 1024;
     private static final int INSTANCE_SIZE = instanceSize(ProbeScratch.class);
 
-    // a single table's prober hashes a mini-batch here: hashes of non-null positions, BIGINT keys, and positions
+    // a single table's prober hashes a mini-batch here: hashes of non-null positions, BIGINT, INTEGER or DATE keys, and positions
     final long[] hashes = new long[BATCH_SIZE];
     final long[] keys = new long[BATCH_SIZE];
     final int[] positions = new int[BATCH_SIZE];
