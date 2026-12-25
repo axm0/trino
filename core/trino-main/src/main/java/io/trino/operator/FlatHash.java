@@ -33,7 +33,6 @@ import static io.trino.spi.StandardErrorCode.GENERIC_INSUFFICIENT_RESOURCES;
 import static it.unimi.dsi.fastutil.HashCommon.mix;
 import static java.lang.Math.addExact;
 import static java.lang.Math.ceilDiv;
-import static java.lang.Math.max;
 import static java.lang.Math.multiplyExact;
 import static java.lang.Math.toIntExact;
 import static java.nio.ByteOrder.LITTLE_ENDIAN;
@@ -57,25 +56,22 @@ public final class FlatHash
     private static final long CONTROL_HIGH_BITS = 0x80_80_80_80_80_80_80_80L;
     private static final long CONTROL_LOW_BITS = 0x01_01_01_01_01_01_01_01L;
 
-    private static final int RECORDS_PER_GROUP_SHIFT = 10;
-    private static final int RECORDS_PER_GROUP = 1 << RECORDS_PER_GROUP_SHIFT;
-    private static final int RECORDS_PER_GROUP_MASK = RECORDS_PER_GROUP - 1;
-
     private static final VarHandle LONG_HANDLE = MethodHandles.byteArrayViewVarHandle(long[].class, LITTLE_ENDIAN);
 
     private final FlatHashStrategy flatHashStrategy;
     private final AppendOnlyVariableWidthData variableWidthData;
+    private final FixedSizeRecords records;
     private final UpdateMemory checkMemoryReservation;
 
     private final boolean cacheHashValue;
-    private final int fixedRecordSize;
     private final int variableWidthOffset;
     private final int fixedValueOffset;
 
     private long[] directory;
-    private byte[][] fixedSizeRecords;
+    // For each slab of records, the variable width chunk that was open before its first record was added. The records of a
+    // slab have no data in earlier chunks. Null when there is no variable width data.
+    private int[] slabFirstChunks;
 
-    private long fixedRecordGroupsRetainedSize;
     private long temporaryRehashRetainedSize;
     private int capacity;
     private int groupMask;
@@ -96,15 +92,14 @@ public final class FlatHash
         // 3. fixed data for each type
         this.variableWidthOffset = cacheHashValue ? Long.BYTES : 0;
         this.fixedValueOffset = variableWidthOffset + (hasVariableData ? AppendOnlyVariableWidthData.POINTER_SIZE : 0);
-        this.fixedRecordSize = fixedValueOffset + flatHashStrategy.getTotalFlatFixedLength();
+        this.records = new FixedSizeRecords(fixedValueOffset + flatHashStrategy.getTotalFlatFixedLength());
+        this.slabFirstChunks = hasVariableData ? new int[1] : null;
 
         this.capacity = computeCapacity(requiredCapacity(expectedSize), MIN_CAPACITY);
         this.groupMask = calculateGroupMask(capacity);
         this.maxFill = calculateMaxFill(capacity);
 
-        int groupsRequired = recordGroupsRequiredForCapacity(capacity);
         this.directory = new long[directoryLength(capacity)];
-        this.fixedSizeRecords = new byte[groupsRequired][];
     }
 
     public FlatHash(FlatHash other)
@@ -112,19 +107,16 @@ public final class FlatHash
         this.flatHashStrategy = other.flatHashStrategy;
         this.checkMemoryReservation = other.checkMemoryReservation;
         this.variableWidthData = other.variableWidthData == null ? null : new AppendOnlyVariableWidthData(other.variableWidthData);
+        this.records = other.records.copy();
+        this.slabFirstChunks = other.slabFirstChunks == null ? null : other.slabFirstChunks.clone();
         this.cacheHashValue = other.cacheHashValue;
-        this.fixedRecordSize = other.fixedRecordSize;
         this.variableWidthOffset = other.variableWidthOffset;
         this.fixedValueOffset = other.fixedValueOffset;
-        this.fixedRecordGroupsRetainedSize = other.fixedRecordGroupsRetainedSize;
         this.capacity = other.capacity;
         this.groupMask = other.groupMask;
         this.nextGroupId = other.nextGroupId;
         this.maxFill = other.maxFill;
         this.directory = other.directory == null ? null : Arrays.copyOf(other.directory, other.directory.length);
-        this.fixedSizeRecords = Arrays.stream(other.fixedSizeRecords)
-                .map(fixedSizeRecords -> fixedSizeRecords == null ? null : Arrays.copyOf(fixedSizeRecords, fixedSizeRecords.length))
-                .toArray(byte[][]::new);
     }
 
     @Override
@@ -132,10 +124,10 @@ public final class FlatHash
     {
         return sumExact(
                 INSTANCE_SIZE,
-                fixedRecordGroupsRetainedSize,
+                records.retainedSizeInBytes(),
                 temporaryRehashRetainedSize,
                 sizeOf(directory),
-                sizeOf(fixedSizeRecords),
+                sizeOf(slabFirstChunks),
                 variableWidthData == null ? 0 : variableWidthData.getRetainedSizeBytes());
     }
 
@@ -171,8 +163,8 @@ public final class FlatHash
         if (groupId < 0 || groupId >= nextGroupId) {
             throw new IllegalArgumentException("groupId out of range: " + groupId);
         }
-        byte[] fixedSizeRecords = getFixedSizeRecords(groupId);
-        int fixedRecordOffset = getFixedRecordOffset(groupId);
+        byte[] fixedSizeRecords = records.slab(groupId);
+        int fixedRecordOffset = records.offset(groupId);
         checkState(!isReleasingOutput() || fixedSizeRecords != null, "groupId already released");
         if (cacheHashValue) {
             return (long) LONG_HANDLE.get(fixedSizeRecords, fixedRecordOffset);
@@ -196,9 +188,8 @@ public final class FlatHash
     {
         checkArgument(groupId < nextGroupId, "groupId out of range");
 
-        int recordGroupIndex = recordGroupIndexForGroupId(groupId);
-        byte[] fixedSizeRecords = this.fixedSizeRecords[recordGroupIndex];
-        int recordOffset = getFixedRecordOffset(groupId);
+        byte[] fixedSizeRecords = records.slab(groupId);
+        int recordOffset = records.offset(groupId);
 
         byte[] variableWidthChunk = null;
         int variableChunkOffset = 0;
@@ -214,16 +205,12 @@ public final class FlatHash
                 variableChunkOffset,
                 blockBuilders);
 
-        // Release memory from the previous fixed size records batch
-        if (isReleasingOutput() && recordOffset == 0 && recordGroupIndex > 0) {
-            byte[] releasedRecords = this.fixedSizeRecords[recordGroupIndex - 1];
-            this.fixedSizeRecords[recordGroupIndex - 1] = null;
-            if (releasedRecords == null) {
-                throw new IllegalStateException("already released previous record batch");
-            }
-            fixedRecordGroupsRetainedSize -= sizeOf(releasedRecords);
+        // the first record of a slab is read after every record in the previous slab
+        if (isReleasingOutput() && recordOffset == 0 && groupId > 0) {
+            int slabIndex = groupId >>> records.shift();
+            records.releaseSlab(slabIndex - 1);
             if (variableWidthData != null) {
-                variableWidthData.freeChunksBefore(fixedSizeRecords, recordOffset + variableWidthOffset);
+                variableWidthData.freeChunksBefore(slabFirstChunks[slabIndex]);
             }
         }
     }
@@ -372,22 +359,17 @@ public final class FlatHash
 
     private int addNewGroup(Block[] blocks, int position, long hash)
     {
-        int groupId = nextGroupId++;
-        int recordGroupIndex = recordGroupIndexForGroupId(groupId);
-        int fixedRecordOffset = getFixedRecordOffset(groupId);
-        byte[] fixedSizeRecords = this.fixedSizeRecords[recordGroupIndex];
-        if (fixedRecordOffset == 0) {
-            if (fixedSizeRecords != null) {
-                throw new IllegalStateException("fixedSizeRecords already exists");
-            }
-            // new record batch start, populate the record batch fields
-            fixedSizeRecords = new byte[multiplyExact(RECORDS_PER_GROUP, fixedRecordSize)];
-            this.fixedSizeRecords[recordGroupIndex] = fixedSizeRecords;
-            fixedRecordGroupsRetainedSize = addExact(fixedRecordGroupsRetainedSize, sizeOf(fixedSizeRecords));
-        }
+        int groupId = records.appendRow();
+        nextGroupId = groupId + 1;
+        byte[] fixedSizeRecords = records.slab(groupId);
+        int fixedRecordOffset = records.offset(groupId);
 
         if (cacheHashValue) {
             LONG_HANDLE.set(fixedSizeRecords, fixedRecordOffset, hash);
+        }
+
+        if (variableWidthData != null && fixedRecordOffset == 0) {
+            recordSlabFirstChunk(groupId >>> records.shift());
         }
 
         byte[] variableWidthChunk = null;
@@ -407,6 +389,14 @@ public final class FlatHash
                 variableWidthChunkOffset);
 
         return groupId;
+    }
+
+    private void recordSlabFirstChunk(int slabIndex)
+    {
+        if (slabIndex == slabFirstChunks.length) {
+            slabFirstChunks = Arrays.copyOf(slabFirstChunks, slabFirstChunks.length * 2);
+        }
+        slabFirstChunks[slabIndex] = variableWidthData.openChunkIndex();
     }
 
     /**
@@ -441,9 +431,6 @@ public final class FlatHash
         maxFill = calculateMaxFill(capacity);
         groupMask = calculateGroupMask(capacity);
 
-        // Resize the record groups top level array to accommodate the new record groups
-        fixedSizeRecords = Arrays.copyOf(fixedSizeRecords, recordGroupsRequiredForCapacity(capacity));
-
         // Construct the new directory
         long[] newDirectory = new long[directoryLength(capacity)];
         for (int groupId = 0; groupId < nextGroupId; groupId++) {
@@ -458,25 +445,10 @@ public final class FlatHash
         checkMemoryReservation.update();
     }
 
-    private static int recordGroupIndexForGroupId(int groupId)
-    {
-        return groupId >> RECORDS_PER_GROUP_SHIFT;
-    }
-
-    private byte[] getFixedSizeRecords(int groupId)
-    {
-        return fixedSizeRecords[recordGroupIndexForGroupId(groupId)];
-    }
-
-    private int getFixedRecordOffset(int groupId)
-    {
-        return (groupId & RECORDS_PER_GROUP_MASK) * fixedRecordSize;
-    }
-
     private boolean valueIdentical(int groupId, Block[] rightBlocks, int rightPosition, long rightHash)
     {
-        byte[] fixedSizeRecords = getFixedSizeRecords(groupId);
-        int fixedRecordsOffset = getFixedRecordOffset(groupId);
+        byte[] fixedSizeRecords = records.slab(groupId);
+        int fixedRecordsOffset = records.offset(groupId);
 
         if (cacheHashValue && rightHash != (long) LONG_HANDLE.get(fixedSizeRecords, fixedRecordsOffset)) {
             return false;
@@ -546,12 +518,6 @@ public final class FlatHash
         // HD 6-1
         long comparison = control ^ repeatedControl;
         return (comparison - CONTROL_LOW_BITS) & ~comparison & CONTROL_HIGH_BITS;
-    }
-
-    private static int recordGroupsRequiredForCapacity(int capacity)
-    {
-        checkArgument(capacity > 0, "capacity must be positive");
-        return max(1, (capacity + 1) >> RECORDS_PER_GROUP_SHIFT);
     }
 
     public static long sumExact(long... values)
