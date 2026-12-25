@@ -64,6 +64,7 @@ public final class FlatHash
     private final UpdateMemory checkMemoryReservation;
 
     private final boolean cacheHashValue;
+    private final boolean usesSharedPointer;
     private final int variableWidthOffset;
     private final int fixedValueOffset;
 
@@ -82,16 +83,19 @@ public final class FlatHash
     {
         this.flatHashStrategy = requireNonNull(flatHashStrategy, "flatHashStrategy is null");
         this.checkMemoryReservation = requireNonNull(checkMemoryReservation, "checkMemoryReservation is null");
-        boolean hasVariableData = flatHashStrategy.isAnyVariableWidth();
+        boolean hasVariableData = flatHashStrategy.usesVariableWidthData();
         this.variableWidthData = hasVariableData ? new AppendOnlyVariableWidthData() : null;
         this.cacheHashValue = cacheHashValue;
+        this.usesSharedPointer = flatHashStrategy.usesSharedPointer();
 
         // the record is laid out as follows:
         // 1. optional raw hash (long)
-        // 2. optional variable width pointer (int chunkIndex, int chunkOffset)
-        // 3. fixed data for each type
+        // 2. optional variable width pointer (int chunkIndex, int chunkOffset), shared by all variable width types that are
+        //    not a FlatStringSlot
+        // 3. fixed data for each type; in a key with few varchar or varbinary columns, each of them is a FlatStringSlot with
+        //    its own pointer, and otherwise a FlatStringLength
         this.variableWidthOffset = cacheHashValue ? Long.BYTES : 0;
-        this.fixedValueOffset = variableWidthOffset + (hasVariableData ? AppendOnlyVariableWidthData.POINTER_SIZE : 0);
+        this.fixedValueOffset = variableWidthOffset + (usesSharedPointer ? AppendOnlyVariableWidthData.POINTER_SIZE : 0);
         this.records = new FixedSizeRecords(fixedValueOffset + flatHashStrategy.getTotalFlatFixedLength());
         this.slabFirstChunks = hasVariableData ? new int[1] : null;
 
@@ -110,6 +114,7 @@ public final class FlatHash
         this.records = other.records.copy();
         this.slabFirstChunks = other.slabFirstChunks == null ? null : other.slabFirstChunks.clone();
         this.cacheHashValue = other.cacheHashValue;
+        this.usesSharedPointer = other.usesSharedPointer;
         this.variableWidthOffset = other.variableWidthOffset;
         this.fixedValueOffset = other.fixedValueOffset;
         this.capacity = other.capacity;
@@ -171,12 +176,12 @@ public final class FlatHash
         }
         byte[] variableWidthChunk = null;
         int variableChunkOffset = 0;
-        if (variableWidthData != null) {
+        if (usesSharedPointer) {
             variableWidthChunk = variableWidthData.getChunk(fixedSizeRecords, fixedRecordOffset + variableWidthOffset);
             variableChunkOffset = getChunkOffset(fixedSizeRecords, fixedRecordOffset + variableWidthOffset);
         }
         try {
-            return flatHashStrategy.hash(fixedSizeRecords, fixedRecordOffset + fixedValueOffset, variableWidthChunk, variableChunkOffset);
+            return flatHashStrategy.hash(fixedSizeRecords, fixedRecordOffset + fixedValueOffset, variableWidthData, variableWidthChunk, variableChunkOffset);
         }
         catch (Throwable throwable) {
             throwIfUnchecked(throwable);
@@ -193,7 +198,7 @@ public final class FlatHash
 
         byte[] variableWidthChunk = null;
         int variableChunkOffset = 0;
-        if (variableWidthData != null) {
+        if (usesSharedPointer) {
             variableWidthChunk = variableWidthData.getChunk(fixedSizeRecords, recordOffset + variableWidthOffset);
             variableChunkOffset = getChunkOffset(fixedSizeRecords, recordOffset + variableWidthOffset);
         }
@@ -201,6 +206,7 @@ public final class FlatHash
         flatHashStrategy.readFlat(
                 fixedSizeRecords,
                 recordOffset + fixedValueOffset,
+                variableWidthData,
                 variableWidthChunk,
                 variableChunkOffset,
                 blockBuilders);
@@ -374,7 +380,7 @@ public final class FlatHash
 
         byte[] variableWidthChunk = null;
         int variableWidthChunkOffset = 0;
-        if (variableWidthData != null) {
+        if (usesSharedPointer) {
             int variableWidthSize = flatHashStrategy.getTotalVariableWidth(blocks, position);
             variableWidthChunk = variableWidthData.allocate(fixedSizeRecords, fixedRecordOffset + variableWidthOffset, variableWidthSize);
             variableWidthChunkOffset = getChunkOffset(fixedSizeRecords, fixedRecordOffset + variableWidthOffset);
@@ -385,6 +391,7 @@ public final class FlatHash
                 position,
                 fixedSizeRecords,
                 fixedRecordOffset + fixedValueOffset,
+                variableWidthData,
                 variableWidthChunk,
                 variableWidthChunkOffset);
 
@@ -456,7 +463,7 @@ public final class FlatHash
 
         byte[] variableWidthChunk = null;
         int variableWidthChunkOffset = 0;
-        if (variableWidthData != null) {
+        if (usesSharedPointer) {
             variableWidthChunk = variableWidthData.getChunk(fixedSizeRecords, fixedRecordsOffset + variableWidthOffset);
             variableWidthChunkOffset = getChunkOffset(fixedSizeRecords, fixedRecordsOffset + variableWidthOffset);
         }
@@ -464,6 +471,7 @@ public final class FlatHash
         return flatHashStrategy.valueIdentical(
                 fixedSizeRecords,
                 fixedRecordsOffset + fixedValueOffset,
+                variableWidthData,
                 variableWidthChunk,
                 variableWidthChunkOffset,
                 rightBlocks,
