@@ -60,6 +60,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.plugin.deltalake.DeltaLakeErrorCode.DELTA_LAKE_INVALID_SCHEMA;
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getParquetWriterOptions;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.extractSchema;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.LAST_CHECKPOINT_FILENAME;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogUtil.getTransactionLogDir;
 import static io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointEntryIterator.EntryType.ADD;
@@ -192,6 +193,10 @@ public class CheckpointWriterManager
                                     logTailEntries.addFileEntries().stream().map(FileEntryKey::of),
                                     logTailEntries.removeFileEntries().stream().map(FileEntryKey::of))
                             .collect(toImmutableSet());
+                    MetadataAndProtocolEntry lastCheckpoint = lastCheckpointMetadataAndProtocol.get();
+                    RowStatisticsConverter rowStatisticsConverter = new RowStatisticsConverter(
+                            extractSchema(lastCheckpoint.metadataEntry(), lastCheckpoint.protocolEntry(), typeManager),
+                            extractSchema(logTailEntries.metadataEntry(), logTailEntries.protocolEntry(), typeManager));
                     try (Stream<DeltaLakeTransactionLogEntry> checkpointLogEntriesStream = snapshot.getCheckpointTransactionLogEntries(
                             session,
                             ImmutableSet.of(ADD, REMOVE),
@@ -208,7 +213,7 @@ public class CheckpointWriterManager
                             try {
                                 AddFileEntry addFileEntry = logEntry.getAdd();
                                 if (addFileEntry != null && !logTailFileKeys.contains(FileEntryKey.of(addFileEntry))) {
-                                    checkpointFileWriter.writeAddFile(addFileEntry);
+                                    checkpointFileWriter.writeAddFile(rowStatisticsConverter.convert(addFileEntry));
                                 }
                                 RemoveFileEntry removeFileEntry = logEntry.getRemove();
                                 if (removeFileEntry != null && !logTailFileKeys.contains(FileEntryKey.of(removeFileEntry))) {

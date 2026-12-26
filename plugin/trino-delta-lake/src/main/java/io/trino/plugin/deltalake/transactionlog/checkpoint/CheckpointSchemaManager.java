@@ -172,7 +172,7 @@ public class CheckpointSchemaManager
         return RowType.from(addFields.build());
     }
 
-    private static RowType.Field buildNullCountType(Optional<String> columnName, Type columnType)
+    static RowType.Field buildNullCountType(Optional<String> columnName, Type columnType)
     {
         if (columnType instanceof RowType rowType) {
             RowType rowTypeFromFields = RowType.from(
