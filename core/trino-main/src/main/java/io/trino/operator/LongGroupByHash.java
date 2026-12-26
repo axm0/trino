@@ -37,6 +37,7 @@ import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TinyintType.TINYINT;
+import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.util.Objects.checkFromIndexSize;
 import static java.util.Objects.requireNonNull;
@@ -51,8 +52,10 @@ public class LongGroupByHash
     private static final int BATCH_SIZE = 1024;
 
     private final Type type;
-    // the keys and their group ids, in the layout for the width of the type
-    private final GroupKeyTable table;
+    private final int expectedSize;
+    // The keys and their group ids. This is a dense table until the keys do not fit in a small range, and from then on a hash
+    // table with the layout for the width of the type.
+    private GroupKeyTable table;
 
     private DictionaryLookBack dictionaryLookBack;
 
@@ -65,7 +68,9 @@ public class LongGroupByHash
     {
         this.type = requireNonNull(type, "type is null");
         checkArgument(isSupportedType(type), "Unsupported type: %s", type);
-        table = is64BitType(type) ? new LongKeyTable(expectedSize) : new IntKeyTable(expectedSize);
+        checkArgument(expectedSize > 0, "expectedSize must be greater than zero");
+        this.expectedSize = expectedSize;
+        table = new DenseKeyTable();
 
         // This interface is used for actively reserving memory (push model) for rehash.
         // The caller can also query memory usage on this object (pull model)
@@ -75,6 +80,7 @@ public class LongGroupByHash
     private LongGroupByHash(LongGroupByHash other)
     {
         type = other.type;
+        expectedSize = other.expectedSize;
         table = other.table.copy();
         dictionaryLookBack = other.dictionaryLookBack == null ? null : other.dictionaryLookBack.copy();
         updateMemory = other.updateMemory;
@@ -146,7 +152,7 @@ public class LongGroupByHash
                 blockBuilder.appendNull();
             }
             else {
-                type.writeLong(blockBuilder, table.getKey(groupId));
+                type.writeLong(blockBuilder, getKey(table, groupId));
             }
         }
     }
@@ -180,7 +186,7 @@ public class LongGroupByHash
     public long getRawHash(int groupId)
     {
         // every supported type has this hash code operator, and the null group has the value 0, which hashes to 0 as null does
-        return AbstractLongType.hash(table.getKey(groupId));
+        return AbstractLongType.hash(getKey(table, groupId));
     }
 
     @VisibleForTesting
@@ -201,14 +207,45 @@ public class LongGroupByHash
         checkState(!table.isReleased(), "already releasing output");
     }
 
-    private int putIfAbsent(int position, Block block)
+    // The next two methods run for each row or group. They choose the class of the table themselves, because in a server that has
+    // used all three classes, a virtual call would not be inlined.
+    private static long getKey(GroupKeyTable table, int groupId)
+    {
+        return switch (table) {
+            case DenseKeyTable denseTable -> denseTable.getKey(groupId);
+            case IntKeyTable intTable -> intTable.getKey(groupId);
+            case LongKeyTable longTable -> longTable.getKey(groupId);
+        };
+    }
+
+    private static int putIfAbsent(GroupKeyTable table, long key)
+    {
+        return switch (table) {
+            case DenseKeyTable denseTable -> denseTable.putIfAbsent(key);
+            case IntKeyTable intTable -> intTable.putIfAbsent(key);
+            case LongKeyTable longTable -> longTable.putIfAbsent(key);
+        };
+    }
+
+    /**
+     * Returns the group id, or -1 if the memory to add the key is not available. The table must have room for one group.
+     */
+    private int putIfAbsent(int position, ValueBlock block)
     {
         int groupId;
         if (block.isNull(position)) {
             groupId = table.putNullIfAbsent();
         }
         else {
-            groupId = table.putIfAbsent(type.getLong(block, position));
+            long key = type.getLong(block, position);
+            groupId = putIfAbsent(table, key);
+            if (groupId < 0) {
+                // for the whole block, because the entries of a dictionary are looked up in any order
+                if (!widenOrReplaceDenseTable((DenseKeyTable) table, block, 0) || !ensureHashTableSize(1)) {
+                    return -1;
+                }
+                groupId = putIfAbsent(table, key);
+            }
         }
         // increase capacity, if necessary
         if (needRehash()) {
@@ -217,9 +254,40 @@ public class LongGroupByHash
         return groupId;
     }
 
+    /**
+     * Makes the dense table accept the keys at the positions of the block from {@code offset} on. If they do not fit in a small
+     * range, a hash table replaces it, and every group keeps its id. Returns false if the memory for that is not available.
+     */
+    private boolean widenOrReplaceDenseTable(DenseKeyTable denseTable, ValueBlock block, int offset)
+    {
+        // The slots are at most 128 KiB. As for the other small buffers, the caller accounts for them after the page.
+        if (denseTable.tryWiden(block, offset)) {
+            return true;
+        }
+
+        boolean is64BitType = is64BitType(type);
+        // with room for the next batch, so that the new table does not have to grow at once
+        int size = max(expectedSize, denseTable.getGroupCount() + min(block.getPositionCount() - offset, BATCH_SIZE));
+        long sizeInBytes = is64BitType ? LongKeyTable.getInitialSizeInBytes(size) : IntKeyTable.getInitialSizeInBytes(size);
+        preallocatedMemoryInBytes = sizeInBytes + currentPageSizeInBytes;
+        if (!updateMemory.update()) {
+            // reserved memory but has exceeded the limit
+            return false;
+        }
+
+        HashKeyTable hashTable = is64BitType ? new LongKeyTable(size) : new IntKeyTable(size);
+        denseTable.copyGroupsTo(hashTable);
+        table = hashTable;
+
+        preallocatedMemoryInBytes = 0;
+        // release temporary memory reservation
+        updateMemory.update();
+        return true;
+    }
+
     private boolean tryRehash()
     {
-        // An estimate of how much extra memory is needed before we can go ahead and expand the hash table.
+        // An estimate of how much extra memory is needed before we can go ahead and expand the table.
         // This includes the arrays of the larger table as well as the page in progress plus the group ids it returns
         preallocatedMemoryInBytes = table.getGrownSizeInBytes() + currentPageSizeInBytes;
         if (!updateMemory.update()) {
@@ -249,14 +317,19 @@ public class LongGroupByHash
         currentPageSizeInBytes -= dictionary.getRetainedSizeInBytes();
     }
 
-    private int registerGroupId(Block dictionary, int positionInDictionary)
+    /**
+     * Returns the group id, or -1 if the memory to add the key is not available.
+     */
+    private int registerGroupId(ValueBlock dictionary, int positionInDictionary)
     {
         if (dictionaryLookBack.isProcessed(positionInDictionary)) {
             return dictionaryLookBack.getGroupId(positionInDictionary);
         }
 
         int groupId = putIfAbsent(positionInDictionary, dictionary);
-        dictionaryLookBack.setProcessed(positionInDictionary, groupId);
+        if (groupId >= 0) {
+            dictionaryLookBack.setProcessed(positionInDictionary, groupId);
+        }
         return groupId;
     }
 
@@ -278,21 +351,42 @@ public class LongGroupByHash
         {
             int positionCount = block.getPositionCount();
             checkState(lastPosition <= positionCount, "position count out of bound");
-            int remainingPositions = positionCount - lastPosition;
 
+            // A dense table can become a hash table, but never the other way around, so each has a loop of its own. In a single loop,
+            // the JIT compiler would inline both tables, which can make the loop slower for a hash table. A batch of the dense table
+            // is a method of its own to keep this method small.
+            while (lastPosition < positionCount && table instanceof DenseKeyTable denseTable) {
+                if (!processDenseBatch(denseTable)) {
+                    return false;
+                }
+            }
+
+            int remainingPositions = positionCount - lastPosition;
             while (remainingPositions != 0) {
                 int batchSize = min(remainingPositions, BATCH_SIZE);
                 if (!ensureHashTableSize(batchSize)) {
                     return false;
                 }
 
-                table.putIfAbsent(block, lastPosition, batchSize);
+                ((HashKeyTable) table).putIfAbsent(block, lastPosition, batchSize);
 
                 lastPosition += batchSize;
                 remainingPositions -= batchSize;
             }
             verify(lastPosition == positionCount);
             return true;
+        }
+
+        private boolean processDenseBatch(DenseKeyTable denseTable)
+        {
+            int batchSize = min(block.getPositionCount() - lastPosition, BATCH_SIZE);
+            if (!ensureHashTableSize(batchSize)) {
+                return false;
+            }
+
+            int batchEnd = lastPosition + batchSize;
+            lastPosition = denseTable.putIfAbsent(block, lastPosition, batchSize);
+            return lastPosition == batchEnd || widenOrReplaceDenseTable(denseTable, block, lastPosition);
         }
 
         @Override
@@ -306,7 +400,7 @@ public class LongGroupByHash
     class AddDictionaryPageWork
             implements Work<Void>
     {
-        private final Block dictionary;
+        private final ValueBlock dictionary;
         private final DictionaryBlock block;
 
         private int lastPosition;
@@ -334,7 +428,9 @@ public class LongGroupByHash
             // Therefore needRehash will not generally return true even if we have just crossed the capacity boundary.
             while (lastPosition < positionCount && !needRehash()) {
                 int positionInDictionary = block.getId(lastPosition);
-                registerGroupId(dictionary, positionInDictionary);
+                if (registerGroupId(dictionary, positionInDictionary) < 0) {
+                    return false;
+                }
                 lastPosition++;
             }
             return lastPosition == positionCount;
@@ -376,10 +472,9 @@ public class LongGroupByHash
             }
 
             // Only needs to process the first row since it is Run Length Encoded
-            putIfAbsent(0, block.getValue());
-            finished = true;
+            finished = putIfAbsent(0, block.getValue()) >= 0;
 
-            return true;
+            return finished;
         }
 
         @Override
@@ -412,21 +507,39 @@ public class LongGroupByHash
             checkState(lastPosition <= positionCount, "position count out of bound");
             checkState(!finished);
 
-            int remainingPositions = positionCount - lastPosition;
+            // two loops for the reason given in AddPageWork
+            while (lastPosition < positionCount && table instanceof DenseKeyTable denseTable) {
+                if (!processDenseBatch(denseTable)) {
+                    return false;
+                }
+            }
 
+            int remainingPositions = positionCount - lastPosition;
             while (remainingPositions != 0) {
                 int batchSize = min(remainingPositions, BATCH_SIZE);
                 if (!ensureHashTableSize(batchSize)) {
                     return false;
                 }
 
-                table.putIfAbsent(block, lastPosition, batchSize, groupIds);
+                ((HashKeyTable) table).putIfAbsent(block, lastPosition, batchSize, groupIds);
 
                 lastPosition += batchSize;
                 remainingPositions -= batchSize;
             }
             verify(lastPosition == positionCount);
             return true;
+        }
+
+        private boolean processDenseBatch(DenseKeyTable denseTable)
+        {
+            int batchSize = min(block.getPositionCount() - lastPosition, BATCH_SIZE);
+            if (!ensureHashTableSize(batchSize)) {
+                return false;
+            }
+
+            int batchEnd = lastPosition + batchSize;
+            lastPosition = denseTable.putIfAbsent(block, lastPosition, batchSize, groupIds);
+            return lastPosition == batchEnd || widenOrReplaceDenseTable(denseTable, block, lastPosition);
         }
 
         @Override
@@ -444,7 +557,7 @@ public class LongGroupByHash
             implements Work<int[]>
     {
         private final int[] groupIds;
-        private final Block dictionary;
+        private final ValueBlock dictionary;
         private final DictionaryBlock block;
 
         private boolean finished;
@@ -477,6 +590,9 @@ public class LongGroupByHash
             while (lastPosition < positionCount && !needRehash()) {
                 int positionInDictionary = block.getId(lastPosition);
                 int groupId = registerGroupId(dictionary, positionInDictionary);
+                if (groupId < 0) {
+                    return false;
+                }
                 groupIds[lastPosition] = groupId;
                 lastPosition++;
             }
@@ -525,8 +641,8 @@ public class LongGroupByHash
 
             // Only needs to process the first row since it is Run Length Encoded
             groupId = putIfAbsent(0, block.getValue());
-            processFinished = true;
-            return true;
+            processFinished = groupId >= 0;
+            return processFinished;
         }
 
         @Override
