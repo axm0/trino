@@ -112,6 +112,7 @@ import static io.trino.plugin.deltalake.DeltaLakeErrorCode.DELTA_LAKE_INVALID_SC
 import static io.trino.plugin.deltalake.DeltaTestingConnectorSession.SESSION;
 import static io.trino.plugin.deltalake.TestingDeltaLakeUtils.copyDirectoryContents;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.extractPartitionColumns;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.extractSchema;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.getColumnsMetadata;
 import static io.trino.plugin.deltalake.transactionlog.TemporalTimeTravelUtil.findLatestVersionUsingTemporal;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogUtil.getTransactionLogJsonEntryPath;
@@ -3404,28 +3405,29 @@ public class TestDeltaLakeBasic
                 .skippingTypesCheck()
                 .matches("VALUES " +
                         "('col_int', 'integer')," +
-                        "('simple_variant', 'json')," +
-                        "('array_variant', 'array(json)')," +
-                        "('map_variant', 'map(varchar, json)')," +
-                        "('struct_variant', 'row(\"x\" json)')," +
+                        "('simple_variant', 'variant')," +
+                        "('array_variant', 'array(variant)')," +
+                        "('map_variant', 'map(varchar, variant)')," +
+                        "('struct_variant', 'row(\"x\" variant)')," +
                         "('col_string', 'varchar')");
 
         assertThat(query("SELECT col_int, simple_variant, array_variant[1], map_variant['key1'], struct_variant.x, col_string FROM variant"))
                 .skippingTypesCheck()
-                .matches("VALUES " +
-                        "(1, JSON '{\"col\":1}', JSON '{\"array\":2}', JSON '{\"map\":3}', JSON '{\"struct\":4}', 'test data')," +
-                        "(2, JSON '{\"col\":null}', JSON '{\"array\":null}', JSON '{\"map\":null}', JSON '{\"struct\":null}', 'test null data')," +
-                        "(3, NULL, NULL, NULL, NULL, 'test null')," +
-                        "(4, JSON '1', JSON '2', JSON '3', JSON '4', 'test without fields')");
-
-        assertQueryFails("INSERT INTO variant VALUES (2, null, null, null, null, 'new data')", "Unsupported writer features: .*");
+                .matches(
+                        """
+                        VALUES
+                        (1, CAST(JSON '{"col":1}' AS VARIANT), CAST(JSON '{"array":2}' AS VARIANT), CAST(JSON '{"map":3}' AS VARIANT), CAST(JSON '{"struct":4}' AS VARIANT), 'test data'),
+                        (2, CAST(JSON '{"col":null}' AS VARIANT), CAST(JSON '{"array":null}' AS VARIANT), CAST(JSON '{"map":null}' AS VARIANT), CAST(JSON '{"struct":null}' AS VARIANT), 'test null data'),
+                        (3, NULL, NULL, NULL, NULL, 'test null'),
+                        (4, CAST(1 AS VARIANT), CAST(2 AS VARIANT), CAST(3 AS VARIANT), CAST(4 AS VARIANT), 'test without fields')
+                        """);
     }
 
     /**
      * @see databricks154.test_variant_null
      */
     @Test
-    public void testVariantReadNull()
+    public void testVariantNull()
             throws Exception
     {
         String tableName = "test_variant_null_" + randomNameSuffix();
@@ -3433,26 +3435,35 @@ public class TestDeltaLakeBasic
         copyDirectoryContents(new File(Resources.getResource("databricks154/test_variant_null").toURI()).toPath(), tableLocation);
         assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
 
-        assertThat(query("SELECT id FROM " + tableName + " WHERE x = JSON 'null'"))
+        assertThat(query("SELECT id FROM " + tableName + " WHERE variant_is_null(x)"))
                 .matches("VALUES 3");
-
-        assertThat(query("SELECT * FROM " + tableName + " WHERE id = 3"))
-                .skippingTypesCheck()
-                .matches("VALUES (3, JSON 'null', NULL)");
-        assertThat(query("SELECT * FROM " + tableName + " WHERE id = 4"))
-                .skippingTypesCheck()
-                .matches("VALUES (4, NULL, NULL)");
         assertThat(query("SELECT id FROM " + tableName + " WHERE x IS NULL"))
                 .matches("VALUES 4");
+        assertThat(query("SELECT id FROM " + tableName + " WHERE x = CAST(JSON '{\"a\":2}' AS VARIANT)"))
+                .matches("VALUES 2");
+
+        // The table uses the preview feature, which must not be replaced when writing
+        assertUpdate("INSERT INTO " + tableName + " VALUES (6, CAST(JSON 'null' AS VARIANT), MAP(ARRAY['key1'], ARRAY[CAST(JSON 'null' AS VARIANT)])), (7, NULL, NULL)", 2);
+        assertUpdate("ALTER TABLE " + tableName + " ADD COLUMN z variant");
+        ProtocolEntry protocolEntry = getEntriesFromJson(3, tableLocation.resolve("_delta_log").toString()).get(1).getProtocol();
+        assertThat(protocolEntry.readerFeatures()).hasValue(ImmutableSet.of("deletionVectors", "variantType-preview"));
+        assertThat(protocolEntry.writerFeatures()).hasValue(ImmutableSet.of("deletionVectors", "variantType-preview"));
 
         assertThat(query("TABLE " + tableName))
                 .skippingTypesCheck()
-                .matches("VALUES " +
-                        "(1, JSON '{\"a\":1}', MAP(ARRAY['key1'], ARRAY[NULL]))," +
-                        "(2, JSON '{\"a\":2}', MAP(ARRAY['key1'], ARRAY[JSON '{\"key\":\"value\"}']))," +
-                        "(3, JSON 'null', NULL)," +
-                        "(4, NULL, NULL)," +
-                        "(5, JSON '{\"a\":5}', NULL)");
+                .matches(
+                        """
+                        VALUES
+                        (1, CAST(JSON '{"a":1}' AS VARIANT), MAP(ARRAY['key1'], ARRAY[NULL]), NULL),
+                        (2, CAST(JSON '{"a":2}' AS VARIANT), MAP(ARRAY['key1'], ARRAY[CAST(JSON '{"key":"value"}' AS VARIANT)]), NULL),
+                        (3, CAST(JSON 'null' AS VARIANT), NULL, NULL),
+                        (4, NULL, NULL, NULL),
+                        (5, CAST(JSON '{"a":5}' AS VARIANT), NULL, NULL),
+                        (6, CAST(JSON 'null' AS VARIANT), MAP(ARRAY['key1'], ARRAY[CAST(JSON 'null' AS VARIANT)]), NULL),
+                        (7, NULL, NULL, NULL)
+                        """);
+
+        assertUpdate("DROP TABLE " + tableName);
     }
 
     /**
@@ -3467,14 +3478,8 @@ public class TestDeltaLakeBasic
         copyDirectoryContents(new File(Resources.getResource("databricks154/variant_read_after_optimization").toURI()).toPath(), tableLocation);
         assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
 
-        assertThat(query("DESCRIBE " + tableName)).result().projected("Column", "Type")
-                .skippingTypesCheck()
-                .matches("VALUES " +
-                        "('id', 'integer')," +
-                        "('col_variant', 'json')");
-
         // works with the version before executing optimization
-        assertThat(query("SELECT col_variant FROM " + tableName + " FOR VERSION AS OF 1"))
+        assertThat(query("SELECT CAST(col_variant AS JSON) FROM " + tableName + " FOR VERSION AS OF 1"))
                 .matches(
                         """
                         VALUES
@@ -3484,17 +3489,10 @@ public class TestDeltaLakeBasic
                         JSON '{"a":[1,2],"b":{"x":true}}',
                         JSON '[{"x":1},{"y":"z"}]'
                         """);
-        // works correctly with json_extract function
-        assertThat(query("SELECT json_extract(col_variant, '$[1]') AS second_value FROM " + tableName + " FOR VERSION AS OF 1"))
-                .skippingTypesCheck()
-                .matches("VALUES '\"b\"', '\"a\"', NULL, NULL, '{\"y\":\"z\"}'");
-        assertThat(query("SELECT json_extract(col_variant, '$.a') AS second_value FROM " + tableName + " FOR VERSION AS OF 1"))
-                .skippingTypesCheck()
-                .matches("VALUES NULL, NULL, '1', '[1,2]', NULL");
 
         // after optimization,
         // all rows of variant column read successfully
-        assertThat(query("SELECT col_variant FROM " + tableName))
+        assertThat(query("SELECT CAST(col_variant AS JSON) FROM " + tableName))
                 .matches(
                         """
                         VALUES
@@ -3508,19 +3506,10 @@ public class TestDeltaLakeBasic
                         JSON '{"deep":{"deeper_a":{"value":"vaa"},"deeper_b":{"value":"vbb"}}}',
                         JSON '{"deep":{"deeper_c":{"value":"vc"}}}'
                         """);
-        // works correctly with json_extract function
-        assertThat(query("SELECT json_extract(col_variant, '$[1]') AS second_value FROM " + tableName))
-                .skippingTypesCheck()
-                .matches("VALUES '\"b\"', '\"a\"', NULL, NULL, '{\"y\":\"z\"}', NULL, NULL, NULL, NULL");
-        assertThat(query("SELECT json_extract(col_variant, '$.a') as variant_a FROM " + tableName + " WHERE id <= 4"))
-                .skippingTypesCheck()
-                .matches("VALUES NULL, NULL, '1', '[1,2]'");
-        assertThat(query("SELECT json_extract(col_variant, '$.deep.deeper_a') as variant_deeper_a FROM " + tableName + " WHERE id >= 7"))
-                .skippingTypesCheck()
-                .matches("VALUES '{\"value\":\"va\"}', '{\"value\":\"vaa\"}', NULL");
-        assertThat(query("SELECT json_extract(col_variant, '$.deep.deeper_c') as variant_deeper_c FROM " + tableName + " WHERE id >= 7"))
-                .skippingTypesCheck()
-                .matches("VALUES NULL, NULL, '{\"value\":\"vc\"}'");
+        assertThat(query("SELECT id, CAST(col_variant['deep']['deeper_a']['value'] AS VARCHAR) FROM " + tableName + " WHERE id >= 7"))
+                .matches("VALUES (7, VARCHAR 'va'), (8, 'vaa'), (9, NULL)");
+
+        assertUpdate("DROP TABLE " + tableName);
     }
 
     /**
@@ -3529,40 +3518,171 @@ public class TestDeltaLakeBasic
     @Test
     public void testVariantTypes()
     {
-        assertThat(query(
-                """
-                SELECT
-                 col_boolean,
-                 col_long,
-                 col_float,
-                 col_double,
-                 col_decimal,
-                 col_string,
-                 col_binary,
-                 col_date,
-                 col_timestamp,
-                 col_timestampntz,
-                 col_array,
-                 col_map,
-                 col_struct
-                FROM variant_types"""))
-                .skippingTypesCheck()
+        assertThat(query("TABLE variant_types"))
                 .matches(
                         """
-                        VALUES
-                        ('true',
-                        '1',
-                        '0.2',
-                        '0.3',
-                        '0.4',
-                        '"test data"',
-                        '"ZWg/"',
-                        '"2021-02-03"',
-                        '"2001-08-21 19:02:03.321-06:00"',
-                        '"2021-01-02 12:34:56.123456"',
-                        '[1]',
-                        '{"key1":1,"key2":2}',
-                        '{"x":1}')""");
+                        VALUES (
+                        CAST(true AS VARIANT),
+                        CAST(1 AS VARIANT),
+                        CAST(REAL '0.2' AS VARIANT),
+                        CAST(DOUBLE '0.3' AS VARIANT),
+                        CAST(DECIMAL '0.4' AS VARIANT),
+                        CAST('test data' AS VARIANT),
+                        CAST(X'65683F' AS VARIANT),
+                        CAST(DATE '2021-02-03' AS VARIANT),
+                        CAST(TIMESTAMP '2001-08-22 01:02:03.321000 UTC' AS VARIANT),
+                        CAST(TIMESTAMP '2021-01-02 12:34:56.123456' AS VARIANT),
+                        CAST(ARRAY[1] AS VARIANT),
+                        CAST(MAP(ARRAY['key1', 'key2'], ARRAY[1, 2]) AS VARIANT),
+                        CAST(CAST(ROW(1) AS ROW(x integer)) AS VARIANT))
+                        """);
+    }
+
+    @Test
+    void testWriteVariant()
+            throws Exception
+    {
+        testWriteVariant(ColumnMappingMode.NONE);
+        testWriteVariant(ColumnMappingMode.ID);
+        testWriteVariant(ColumnMappingMode.NAME);
+    }
+
+    private void testWriteVariant(ColumnMappingMode columnMappingMode)
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable(
+                "test_write_variant_",
+                "(id integer, v variant, a array(variant), m map(varchar, variant), r row(x variant, y integer)) " +
+                        "WITH (column_mapping_mode = '" + columnMappingMode + "', checkpoint_interval = 3)")) {
+            String logDirectory = getTableLocation(table.getName()) + "/_delta_log";
+
+            ProtocolEntry protocolEntry = getEntriesFromJson(0, logDirectory).get(1).getProtocol();
+            Set<String> expectedFeatures = columnMappingMode == ColumnMappingMode.NONE ? ImmutableSet.of("variantType") : ImmutableSet.of("variantType", "columnMapping");
+            assertThat(protocolEntry).isEqualTo(new ProtocolEntry(3, 7, Optional.of(expectedFeatures), Optional.of(expectedFeatures)));
+
+            assertUpdate(
+                    "INSERT INTO " + table.getName() + " VALUES " +
+                            """
+                            (1, CAST(JSON '{"a":1}' AS VARIANT), ARRAY[CAST(1 AS VARIANT), NULL, CAST(JSON 'null' AS VARIANT)], MAP(ARRAY['k', 'n'], ARRAY[CAST('x' AS VARIANT), NULL]), ROW(CAST(true AS VARIANT), 10)),
+                            (2, CAST(JSON 'null' AS VARIANT), ARRAY[], MAP(), ROW(NULL, 20)),
+                            (3, NULL, NULL, NULL, NULL)
+                            """,
+                    3);
+
+            // The null count of the variant column excludes variant nulls
+            DeltaLakeFileStatistics statistics = getEntriesFromJson(1, logDirectory).get(1).getAdd().getStats().orElseThrow();
+            MetadataEntry metadataEntry = getEntriesFromJson(0, logDirectory).get(2).getMetaData();
+            List<String> physicalNames = extractSchema(metadataEntry, protocolEntry, TESTING_TYPE_MANAGER).stream()
+                    .map(DeltaLakeColumnMetadata::physicalName)
+                    .collect(toImmutableList());
+            assertThat(statistics.getNullCount()).hasValue(ImmutableMap.of(physicalNames.get(0), 0, physicalNames.get(1), 1));
+            assertThat(statistics.getMinValues()).hasValue(ImmutableMap.of(physicalNames.get(0), 1));
+            assertThat(statistics.getMaxValues()).hasValue(ImmutableMap.of(physicalNames.get(0), 3));
+
+            assertUpdate("UPDATE " + table.getName() + " SET v = CAST(ARRAY[id] AS VARIANT) WHERE v IS NULL", 1);
+            assertUpdate(
+                    "MERGE INTO " + table.getName() + " t USING (VALUES (2, CAST('merged' AS VARIANT)), (4, CAST('inserted' AS VARIANT))) s(id, v) ON t.id = s.id " +
+                            "WHEN MATCHED THEN UPDATE SET v = s.v, r = ROW(s.v, 21) " +
+                            "WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)",
+                    2);
+            assertThat(Path.of(URI.create(logDirectory)).resolve("00000000000000000003.checkpoint.parquet")).exists();
+
+            @Language("SQL") String expected =
+                    """
+                    VALUES
+                    (1, CAST(JSON '{"a":1}' AS VARIANT), ARRAY[CAST(1 AS VARIANT), NULL, CAST(JSON 'null' AS VARIANT)], MAP(ARRAY['k', 'n'], ARRAY[CAST('x' AS VARIANT), NULL]), ROW(CAST(true AS VARIANT), 10)),
+                    (2, CAST('merged' AS VARIANT), ARRAY[], MAP(), ROW(CAST('merged' AS VARIANT), 21)),
+                    (3, CAST(ARRAY[3] AS VARIANT), NULL, NULL, NULL),
+                    (4, CAST('inserted' AS VARIANT), NULL, NULL, NULL)
+                    """;
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '" + table.getName() + "')");
+            assertThat(query("TABLE " + table.getName())).skippingTypesCheck().matches(expected);
+            assertThat(query("SELECT id, r.x FROM " + table.getName() + " WHERE r.x IS NOT NULL")).matches("VALUES (1, CAST(true AS VARIANT)), (2, CAST('merged' AS VARIANT))");
+
+            assertUpdate("ANALYZE " + table.getName());
+            assertUpdate("ALTER TABLE " + table.getName() + " EXECUTE optimize");
+            assertThat(query("TABLE " + table.getName())).skippingTypesCheck().matches(expected);
+
+            assertUpdate("DELETE FROM " + table.getName() + " WHERE v = CAST('merged' AS VARIANT)", 1);
+            assertThat(query("SELECT id FROM " + table.getName())).matches("VALUES 1, 3, 4");
+        }
+    }
+
+    @Test
+    void testWriteVariantTypes()
+    {
+        @Language("SQL") String values =
+                """
+                VALUES
+                CAST(NULL AS VARIANT),
+                CAST(JSON 'null' AS VARIANT),
+                CAST(true AS VARIANT),
+                CAST(TINYINT '1' AS VARIANT),
+                CAST(SMALLINT '1' AS VARIANT),
+                CAST(INTEGER '1' AS VARIANT),
+                CAST(BIGINT '1' AS VARIANT),
+                CAST(REAL '1.0' AS VARIANT),
+                CAST(DOUBLE '1.0' AS VARIANT),
+                CAST(DECIMAL '1.23' AS VARIANT),
+                CAST('hello' AS VARIANT),
+                CAST(X'000102f0feff' AS VARIANT),
+                CAST(DATE '2021-07-24' AS VARIANT),
+                CAST(TIMESTAMP '2021-07-24 03:43:57.987654' AS VARIANT),
+                CAST(TIMESTAMP '2021-07-24 04:43:57.987654 UTC' AS VARIANT),
+                CAST(ARRAY['uno', 'dos'] AS VARIANT),
+                CAST(MAP(ARRAY['a', 'b'], ARRAY[1, 2]) AS VARIANT),
+                CAST(CAST(ROW(42, 'x') AS ROW(id integer, vc varchar)) AS VARIANT)
+                """;
+        try (TestTable table = newTrinoTable("test_write_variant_types_", "AS SELECT * FROM (" + values + ") t(v)")) {
+            assertThat(query("TABLE " + table.getName())).matches(values);
+        }
+    }
+
+    @Test
+    void testVariantChangeDataFeed()
+    {
+        try (TestTable table = newTrinoTable("test_variant_change_data_feed_", "(id integer, v variant) WITH (change_data_feed_enabled = true, deletion_vectors_enabled = true)")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, CAST('one' AS VARIANT)), (2, NULL)", 2);
+            assertUpdate("UPDATE " + table.getName() + " SET v = CAST('two' AS VARIANT) WHERE id = 2", 1);
+            assertThat(query("TABLE " + table.getName()))
+                    .matches("VALUES (1, CAST('one' AS VARIANT)), (2, CAST('two' AS VARIANT))");
+            assertThat(query("SELECT id, v, _change_type FROM TABLE(system.table_changes(CURRENT_SCHEMA, '" + table.getName() + "', 1))"))
+                    .matches("VALUES (2, NULL, VARCHAR 'update_preimage'), (2, CAST('two' AS VARIANT), 'update_postimage')");
+        }
+    }
+
+    @Test
+    void testAddVariantColumn()
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable("test_add_variant_column_", "AS SELECT 1 id")) {
+            assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN r row(v variant)");
+            assertThat(getEntriesFromJson(1, getTableLocation(table.getName()) + "/_delta_log").get(1).getProtocol())
+                    .isEqualTo(new ProtocolEntry(3, 7, Optional.of(ImmutableSet.of("variantType")), Optional.of(ImmutableSet.of("variantType", "appendOnly", "invariants"))));
+
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (2, ROW(CAST('two' AS VARIANT)))", 1);
+            assertThat(query("SELECT id, r.v FROM " + table.getName()))
+                    .matches("VALUES (1, CAST(NULL AS VARIANT)), (2, CAST('two' AS VARIANT))");
+        }
+    }
+
+    /**
+     * @see databricks154.test_variant_null
+     */
+    @Test
+    void testVariantShreddingIsUnsupported()
+            throws Exception
+    {
+        for (String shreddingFeature : ImmutableList.of("variantShredding", "variantShredding-preview")) {
+            String tableName = "test_variant_shredding_" + randomNameSuffix();
+            Path tableLocation = catalogDir.resolve(tableName);
+            copyDirectoryContents(new File(Resources.getResource("databricks154/test_variant_null").toURI()).toPath(), tableLocation);
+            Path transactionLog = tableLocation.resolve("_delta_log/00000000000000000000.json");
+            Files.writeString(transactionLog, Files.readString(transactionLog).replace("\"variantType-preview\"", "\"variantType\",\"" + shreddingFeature + "\""));
+            assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
+
+            assertQueryFails("TABLE " + tableName, ".* Table 'delta.tpch." + tableName + "' does not exist");
+        }
     }
 
     @Test

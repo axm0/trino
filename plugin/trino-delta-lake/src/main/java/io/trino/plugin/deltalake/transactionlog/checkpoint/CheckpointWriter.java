@@ -557,6 +557,8 @@ public class CheckpointWriter
                             RowType.Field::getType));
 
                     return values.entrySet().stream()
+                            // Statistics can have columns missing from the checkpoint schema, such as dropped columns, or rows containing VARIANT written by other engines
+                            .filter(entry -> fieldTypes.containsKey(entry.getKey()))
                             .collect(toMap(
                                     Entry::getKey,
                                     entry -> {
