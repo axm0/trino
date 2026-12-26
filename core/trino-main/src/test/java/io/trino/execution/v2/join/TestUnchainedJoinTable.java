@@ -16,6 +16,7 @@ package io.trino.execution.v2.join;
 import io.airlift.slice.Slices;
 import io.trino.execution.buffer.CompressionCodec;
 import io.trino.execution.v2.ExecutionContext;
+import io.trino.execution.v2.join.JoinRowFormat.GatherScratch;
 import io.trino.execution.v2.spill.LocalSpillStorage;
 import io.trino.execution.v2.spill.SlabRunReader;
 import io.trino.execution.v2.spill.SlabRunWriter;
@@ -1043,7 +1044,7 @@ final class TestUnchainedJoinTable
             }
             assertThat(count).isEqualTo(expectedCount);
             BlockBuilder seqOut = BIGINT.createBlockBuilder(null, expectedCount);
-            table.appendOutput(chain, 0, count, new BlockBuilder[] {seqOut});
+            table.appendOutput(chain, 0, count, new BlockBuilder[] {seqOut}, new GatherScratch());
             Block actualSeq = seqOut.build();
             for (int expected = 0; expected < expectedCount; expected++) {
                 assertThat(BIGINT.getLong(actualSeq, expected))
@@ -1342,7 +1343,7 @@ final class TestUnchainedJoinTable
         assertThat(table.next(matches[0])).isEqualTo(UnchainedJoinTable.NO_ROW);
         BlockBuilder keyOut = BIGINT.createBlockBuilder(null, 1);
         BlockBuilder valOut = VARCHAR.createBlockBuilder(null, 1);
-        table.appendOutput(matches, 0, 1, new BlockBuilder[] {keyOut, valOut});
+        table.appendOutput(matches, 0, 1, new BlockBuilder[] {keyOut, valOut}, new GatherScratch());
         assertThat(BIGINT.getLong(keyOut.build(), 0)).isEqualTo(key);
         assertThat(VARCHAR.getSlice(valOut.build(), 0).toStringUtf8()).isEqualTo(expectedPayload);
     }
@@ -1379,7 +1380,7 @@ final class TestUnchainedJoinTable
             assertThat(count).isEqualTo(expectedDuplicatesPerKey);
 
             BlockBuilder seqOut = BIGINT.createBlockBuilder(null, expectedDuplicatesPerKey);
-            table.appendOutput(chain, 0, count, new BlockBuilder[] {seqOut});
+            table.appendOutput(chain, 0, count, new BlockBuilder[] {seqOut}, new GatherScratch());
             Block actualSeq = seqOut.build();
             for (int expected = 0; expected < expectedDuplicatesPerKey; expected++) {
                 assertThat(BIGINT.getLong(actualSeq, expected))
@@ -1496,7 +1497,7 @@ final class TestUnchainedJoinTable
                 source.indexCapacity(),
                 source.routeBits(),
                 trackMatches);
-        // fromRecords only allocates, so what the table retains is its peak
+        // fromRecords frees nothing but the scratch for its filter pages, so what the table retains is otherwise its peak
         assertThat(reloaded.retainedSizeInBytes()).isLessThanOrEqualTo(before + additionalBound);
         return reloaded;
     }
@@ -1663,7 +1664,7 @@ final class TestUnchainedJoinTable
                             table.appendFilter(chain[0], filterBuilders);
                         }
                         else {
-                            table.appendFilter(chain, 0, chainCount, filterBuilders);
+                            table.appendFilter(chain, 0, chainCount, filterBuilders, new GatherScratch());
                         }
                         Block filterBlock = filterBuilders[filterIndexInProjection].build();
                         for (int c = 0; c < chainCount; c++) {
@@ -1722,7 +1723,7 @@ final class TestUnchainedJoinTable
             table.appendOutput(rowsArr[1], buildTargets);
         }
         else {
-            table.appendOutput(rowsArr, 1, count, buildTargets);
+            table.appendOutput(rowsArr, 1, count, buildTargets, new GatherScratch());
         }
 
         Block[] blocks = new Block[1 + buildTargets.length];
@@ -1760,7 +1761,7 @@ final class TestUnchainedJoinTable
             probeNull.appendNull();
         }
         BlockBuilder[] buildTargets = createBuilders(dataset.buildTypes(), dataset.outputChannels());
-        table.appendOutput(buildRows, 0, count, buildTargets);
+        table.appendOutput(buildRows, 0, count, buildTargets, new GatherScratch());
         Block[] blocks = new Block[1 + buildTargets.length];
         blocks[0] = probeNull.build();
         for (int i = 0; i < buildTargets.length; i++) {
@@ -2484,7 +2485,8 @@ final class TestUnchainedJoinTable
                 assertThat(header).isNotNull();
                 long bound = header.allocatedBytes() + UnchainedJoinTable.fromRecordsAdditionalBytes(header, true, true);
                 reloaded = JoinSlabRunCodec.readFinalized(reader, header, inMemory.format(), 0, true, 1, TYPE_OPERATORS);
-                // the reload goes through fromRecords, which only allocates, so what the table retains is its peak
+                // the reload goes through fromRecords, which frees nothing but the scratch for its filter pages, so what the
+                // table retains is otherwise its peak
                 assertThat(reloaded.retainedSizeInBytes()).isLessThanOrEqualTo(bound);
             }
             assertSortedTable(reloaded, sortCase, keys, ranks, rowIds);
@@ -2689,7 +2691,7 @@ final class TestUnchainedJoinTable
         assertThat(unmatchedCount).isEqualTo(keys.size());
         BlockBuilder sortOut = sortCase.type.createBlockBuilder(null, unmatchedCount);
         BlockBuilder idOut = BIGINT.createBlockBuilder(null, unmatchedCount);
-        table.appendOutput(unmatchedRows, 0, unmatchedCount, new BlockBuilder[] {sortOut, idOut});
+        table.appendOutput(unmatchedRows, 0, unmatchedCount, new BlockBuilder[] {sortOut, idOut}, new GatherScratch());
         Block ids = idOut.build();
         List<Long> actualIds = IntStream.range(0, unmatchedCount).mapToObj(i -> BIGINT.getLong(ids, i)).toList();
         assertEqualsIgnoreOrder(actualIds, rowIds);

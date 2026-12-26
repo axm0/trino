@@ -15,6 +15,7 @@ package io.trino.execution.v2.join;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
+import io.trino.execution.v2.join.JoinRowFormat.GatherScratch;
 import io.trino.execution.v2.join.JoinRowFormat.SortColumn;
 import io.trino.operator.AppendOnlyVariableWidthData;
 import io.trino.operator.FixedSizeRecords;
@@ -258,19 +259,20 @@ public final class UnchainedJoinTable
 
     /**
      * Exact upper bound on additional bytes {@link #fromRecords} will allocate when reloading a
-     * finalized segment described by {@code header}, including exact pre-materialized filter pages.
+     * finalized segment described by {@code header}, including exact pre-materialized filter pages
+     * and the scratch that fills them.
      */
     public static long fromRecordsAdditionalBytes(JoinSlabRunCodec.Header header, boolean trackMatches, boolean sorted)
     {
         requireNonNull(header, "header is null");
         checkArgument(header.kind() == JoinSlabRunCodec.Kind.FINALIZED, "not a finalized segment: %s", header.kind());
         long bytes = fromRecordsAdditionalBytes(header.rowCount(), header.indexCapacity(), trackMatches, sorted);
-        return addExact(bytes, header.filterBytes());
+        return addExact(bytes, addExact(header.filterBytes(), filterScratchBytes(header.filterBytes())));
     }
 
     /**
      * Exact upper bound on additional bytes {@link #fromRecords} will allocate, including
-     * pre-materialized filter pages when {@code format.filterChannelCount() > 0}.
+     * pre-materialized filter pages and the scratch that fills them when {@code format.filterChannelCount() > 0}.
      */
     public static long fromRecordsAdditionalBytes(
             JoinRowFormat format,
@@ -285,7 +287,8 @@ public final class UnchainedJoinTable
         checkArgument(nonNullRowCount >= 0 && nonNullRowCount <= rowCount, "invalid nonNullRowCount %s for %s rows", nonNullRowCount, rowCount);
         checkArgument(filterVariableBytes >= 0, "filterVariableBytes is negative");
         long bytes = fromRecordsAdditionalBytes(rowCount, indexCapacity, trackMatches, sorted);
-        return addExact(bytes, format.filterPagesUpperBoundBytes(nonNullRowCount, filterVariableBytes, FILTER_PAGE_SHIFT));
+        long filterPagesBytes = format.filterPagesUpperBoundBytes(nonNullRowCount, filterVariableBytes, FILTER_PAGE_SHIFT);
+        return addExact(bytes, addExact(filterPagesBytes, filterScratchBytes(filterPagesBytes)));
     }
 
     /**
@@ -542,8 +545,8 @@ public final class UnchainedJoinTable
 
     /**
      * The most bytes the Pass 2 build that made this table held at once, sampled after each of its allocations, so a
-     * test can check it against {@link Builder#finalizePeakBytes}. A table from {@link #fromRecords} only grows, so it
-     * reports 0 and its retained size is its peak.
+     * test can check it against {@link Builder#finalizePeakBytes}. A table from {@link #fromRecords} frees nothing
+     * but the scratch for its filter pages, so it reports 0.
      */
     @VisibleForTesting
     long buildPeakBytes()
@@ -987,10 +990,10 @@ public final class UnchainedJoinTable
         return NO_ROW;
     }
 
-    public void appendOutput(long[] rows, int offset, int count, BlockBuilder[] targets)
+    public void appendOutput(long[] rows, int offset, int count, BlockBuilder[] targets, GatherScratch scratch)
     {
         checkState(!released, "table already released");
-        format.appendOutput(records, rows, offset, count, targets, variableData);
+        format.appendOutput(records, rows, offset, count, targets, variableData, scratch);
     }
 
     public void appendOutput(long row, BlockBuilder[] targets)
@@ -999,10 +1002,10 @@ public final class UnchainedJoinTable
         format.appendOutputRow(records, row, targets, variableData);
     }
 
-    public void appendFilter(long[] rows, int offset, int count, BlockBuilder[] targets)
+    public void appendFilter(long[] rows, int offset, int count, BlockBuilder[] targets, GatherScratch scratch)
     {
         checkState(!released, "table already released");
-        format.appendFilter(records, rows, offset, count, targets, variableData);
+        format.appendFilter(records, rows, offset, count, targets, variableData, scratch);
     }
 
     public void appendFilter(long row, BlockBuilder[] targets)
@@ -1106,6 +1109,7 @@ public final class UnchainedJoinTable
         long retainedSizeInBytes = sizeOfObjectArray(chunkCount);
         Page[] pages = new Page[chunkCount];
         long[] tileRows = new long[min(FILTER_PAGE_SIZE, JoinRowFormat.TILE_ROWS)];
+        GatherScratch scratch = new GatherScratch();
         for (int chunk = 0; chunk < chunkCount; chunk++) {
             int firstRow = chunk << FILTER_PAGE_SHIFT;
             int chunkRows = min(FILTER_PAGE_SIZE, nonNullRowCount - firstRow);
@@ -1116,7 +1120,7 @@ public final class UnchainedJoinTable
                 for (int i = 0; i < count; i++) {
                     tileRows[i] = base + i;
                 }
-                format.appendFilter(records, tileRows, 0, count, builders, variableData);
+                format.appendFilter(records, tileRows, 0, count, builders, variableData, scratch);
             }
             Block[] blocks = new Block[filterChannels];
             for (int c = 0; c < filterChannels; c++) {
@@ -1305,6 +1309,15 @@ public final class UnchainedJoinTable
         }
         int scratchRows = min(nonNullRowCount, max(1, MAX_GROUP_SCRATCH_BYTES / recordSize));
         return sizeOfByteArray(multiplyExact(scratchRows, recordSize));
+    }
+
+    // buildFilterPages holds a gather scratch until its last page is built; a table without filter pages takes none
+    private static long filterScratchBytes(long filterPagesBytes)
+    {
+        if (filterPagesBytes == 0) {
+            return 0;
+        }
+        return GatherScratch.retainedBytes();
     }
 
     private static long fixedRecordsBytesForRows(int recordSize, int expectedRows, int rowCount)
@@ -1736,7 +1749,7 @@ public final class UnchainedJoinTable
             long filterPagesBytes = format.filterPagesUpperBoundBytes(nonNullRows, filterVariableBytes, FILTER_PAGE_SHIFT);
 
             long postScatterPeak = chunkBytes + directoryBytes + targetBytes + continuationsBytes + groupEndsBytes
-                    + max(scratchBytes, addExact(matchedBytes, filterPagesBytes));
+                    + max(scratchBytes, addExact(matchedBytes, addExact(filterPagesBytes, filterScratchBytes(filterPagesBytes))));
             if ((long) nonNullRows * recordSize <= directScatterBytes
                     || (directScatterBytes > 0 && (long) (nonNullRows - maxBucketRows) * recordSize <= directScatterBytes)) {
                 long directPeak = stagedBytes + directoryBytes + targetBytes;
@@ -2413,7 +2426,7 @@ public final class UnchainedJoinTable
                 FilterPages builtFilterPages = buildFilterPages(format, target, variableData, nonNullRowCount);
                 Page[] filterPages = builtFilterPages != null ? builtFilterPages.pages() : null;
                 long filterPagesBytes = builtFilterPages != null ? builtFilterPages.retainedSizeInBytes() : 0;
-                notePeak(matchedBytes + filterPagesBytes);
+                notePeak(matchedBytes + filterPagesBytes + filterScratchBytes(filterPagesBytes));
 
                 long[][] tableContinuations = continuations;
                 long tableContinuationsBytes = continuationsBytes;

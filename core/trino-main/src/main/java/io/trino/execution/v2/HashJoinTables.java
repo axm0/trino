@@ -371,7 +371,7 @@ final class HashJoinTables
                 }
             }
             else {
-                table(rows[start]).appendOutput(rows, start, runEnd - start, builders);
+                table(rows[start]).appendOutput(rows, start, runEnd - start, builders, scratch);
             }
             start = runEnd;
         }
@@ -387,7 +387,7 @@ final class HashJoinTables
         int end = offset + count;
         for (int start = offset; start < end; ) {
             int runEnd = partitionRunEnd(rows, start, end);
-            table(rows[start]).appendFilter(rows, start, runEnd - start, builders);
+            table(rows[start]).appendFilter(rows, start, runEnd - start, builders, scratch);
             start = runEnd;
         }
     }

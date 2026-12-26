@@ -14,6 +14,7 @@
 package io.trino.execution.v2.join;
 
 import io.airlift.slice.Slices;
+import io.trino.execution.v2.join.JoinRowFormat.GatherScratch;
 import io.trino.operator.AppendOnlyVariableWidthData;
 import io.trino.operator.FixedSizeRecords;
 import io.trino.operator.FlatHashStrategyCompiler;
@@ -40,6 +41,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.stream.IntStream;
 
+import static com.google.common.base.Strings.padStart;
 import static io.airlift.slice.SizeOf.sizeOfLongArray;
 import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.block.BlockAssertions.createLongsBlock;
@@ -289,7 +291,7 @@ final class TestJoinRowFormat
 
         // Verify filter gathering (batch + single-row)
         BlockBuilder[] filterBatch = createBuilders(buildTypes, filterChannels);
-        format.appendFilter(records, allRows, 2, rowCount, filterBatch, variableData);
+        format.appendFilter(records, allRows, 2, rowCount, filterBatch, variableData, new GatherScratch());
         assertProjectedBlocksEqual(buildTypes, filterChannels, page, filterBatch, rowCount);
 
         BlockBuilder[] filterSingle = createBuilders(buildTypes, filterChannels);
@@ -396,10 +398,10 @@ final class TestJoinRowFormat
         records.appendRows(2);
         zeroOut.writeRows(zeroOut.columnBlocks(page), 2, records, 0, null);
         // Zero output targets is a clean no-op
-        zeroOut.appendOutput(records, new long[] {0, 1}, 0, 2, new BlockBuilder[0], null);
+        zeroOut.appendOutput(records, new long[] {0, 1}, 0, 2, new BlockBuilder[0], null, new GatherScratch());
         zeroOut.appendOutputRow(records, 0, new BlockBuilder[0], null);
         BlockBuilder[] filterTargets = new BlockBuilder[] {DATE.createBlockBuilder(null, 2)};
-        zeroOut.appendFilter(records, new long[] {0, 1}, 0, 2, filterTargets, null);
+        zeroOut.appendFilter(records, new long[] {0, 1}, 0, 2, filterTargets, null, new GatherScratch());
         assertBlockEquals(DATE, filterTargets[0].build(), page.getBlock(1));
 
         // SQL = semantics: NaN != NaN, -0.0 == +0.0, nested NULL != nested NULL, MAP order-insensitive
@@ -421,12 +423,14 @@ final class TestJoinRowFormat
     void testOverflowTiledWritesAcrossChunksAndJumboEntries(boolean widePointer)
     {
         // > 2 tiles (TILE_ROWS = 128) with inline VARCHAR filter, mixed overflow types, dictionary
-        // blocks, NULLs, chunk boundaries mid-tile, and a jumbo entry (> MAX_CHUNK_SIZE)
+        // blocks, NULLs, chunk boundaries mid-tile, and a jumbo entry (> MAX_CHUNK_SIZE). Every tile of the first
+        // overflow VARCHAR, which is output twice, is too large to stage. The second one, read after it, has a
+        // mixed tile, one with exactly as many bytes as can be staged, and one of only NULLs.
         int rowCount = 300;
-        List<Type> buildTypes = List.of(BIGINT, VARCHAR, BIGINT, INTEGER, DOUBLE, VARCHAR);
+        List<Type> buildTypes = List.of(BIGINT, VARCHAR, BIGINT, INTEGER, DOUBLE, VARCHAR, VARCHAR);
         List<Integer> keyChannels = List.of(0);
         List<Integer> filterChannels = List.of(1);
-        List<Integer> outputChannels = List.of(0, 1, 2, 3, 4, 5);
+        List<Integer> outputChannels = List.of(0, 1, 2, 3, 4, 5, 6, 5);
 
         JoinRowFormat format = new JoinRowFormat(STRATEGY_COMPILER, buildTypes, keyChannels, filterChannels, outputChannels, 1, true, widePointer);
         assertThat(format.overflow()).isTrue();
@@ -446,6 +450,7 @@ final class TestJoinRowFormat
         VARCHAR.writeSlice(outDictValues, Slices.utf8Slice(jumboPayload));
         outDictValues.appendNull();
         int[] dictIds = new int[rowCount];
+        List<String> outStrings = new ArrayList<>();
 
         for (int r = 0; r < rowCount; r++) {
             BIGINT.writeLong(keyBuilder, r * 3L);
@@ -483,9 +488,18 @@ final class TestJoinRowFormat
             else {
                 dictIds[r] = 2; // medium payload forcing chunk splits mid-tile
             }
+            if (r >= 2 * JoinRowFormat.TILE_ROWS || (r < JoinRowFormat.TILE_ROWS && r % 5 == 0)) {
+                outStrings.add(null);
+            }
+            else if (r >= JoinRowFormat.TILE_ROWS) {
+                outStrings.add(padStart("" + r, JoinRowFormat.MAX_STAGED_BYTES / JoinRowFormat.TILE_ROWS, '0'));
+            }
+            else {
+                outStrings.add(r % 7 == 0 ? "" : "payload-" + r);
+            }
         }
         Block outVarcharBlock = DictionaryBlock.create(rowCount, outDictValues.build(), dictIds);
-        Page page = new Page(keyBuilder.build(), filterBuilder.build(), outBigintBuilder.build(), outIntBuilder.build(), outDoubleBuilder.build(), outVarcharBlock);
+        Page page = new Page(keyBuilder.build(), filterBuilder.build(), outBigintBuilder.build(), outIntBuilder.build(), outDoubleBuilder.build(), outVarcharBlock, createStringsBlock(outStrings));
 
         StagingScratch scratch = new StagingScratch();
         FixedSizeRecords records = new FixedSizeRecords(format.recordSize(), rowCount);
@@ -521,7 +535,7 @@ final class TestJoinRowFormat
         assertOutputEquals(buildTypes, format, records, variableData, page, outputChannels, allRows, 0, rowCount);
 
         BlockBuilder[] filterTargets = new BlockBuilder[] {VARCHAR.createBlockBuilder(null, rowCount)};
-        format.appendFilter(records, allRows, 0, rowCount, filterTargets, variableData);
+        format.appendFilter(records, allRows, 0, rowCount, filterTargets, variableData, new GatherScratch());
         assertBlockEquals(VARCHAR, filterTargets[0].build(), page.getBlock(1));
 
         scratch.reset();
@@ -621,7 +635,7 @@ final class TestJoinRowFormat
         assertOutputEquals(buildTypes, format, records, variableData, page, outputChannels, rows, 0, rowCount);
         if (!filterChannels.isEmpty()) {
             BlockBuilder[] filterTargets = createBuilders(buildTypes, filterChannels);
-            format.appendFilter(records, rows, 0, rowCount, filterTargets, variableData);
+            format.appendFilter(records, rows, 0, rowCount, filterTargets, variableData, new GatherScratch());
             assertProjectedBlocksEqual(buildTypes, filterChannels, page, filterTargets, rowCount);
         }
 
@@ -716,7 +730,7 @@ final class TestJoinRowFormat
             int count)
     {
         BlockBuilder[] targets = createBuilders(buildTypes, outputChannels);
-        format.appendOutput(records, rows, offset, count, targets, variableData);
+        format.appendOutput(records, rows, offset, count, targets, variableData, new GatherScratch());
         assertProjectedBlocksEqual(buildTypes, outputChannels, page, targets, count);
     }
 
