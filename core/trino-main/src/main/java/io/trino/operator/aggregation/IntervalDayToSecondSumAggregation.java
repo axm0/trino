@@ -60,15 +60,12 @@ public final class IntervalDayToSecondSumAggregation
     @CombineFunction
     public static void combine(@AggregationState LongIntervalState state, @AggregationState LongIntervalState otherState)
     {
+        // This state is serialized as a row that is never null, so a null partial state gets here
         if (otherState.isNull()) {
             return;
         }
-        if (state.isNull()) {
-            state.setNull(false);
-            state.setMicros(otherState.getMicros());
-            state.setPicosOfMicro(otherState.getPicosOfMicro());
-            return;
-        }
+
+        // The fields of an empty state start at zero, so adding to it needs no check
         add(state, otherState.getMicros(), otherState.getPicosOfMicro());
     }
 

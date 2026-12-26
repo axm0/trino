@@ -99,6 +99,7 @@ import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
+import static io.trino.type.IntervalDayTimeType.INTERVAL_DAY_TIME;
 import static java.lang.Math.max;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
@@ -130,8 +131,9 @@ public class TestHashAggregationOperatorFlatState
     private static final int ORACLE_TIMESTAMP = 9;
     private static final int ORACLE_TIMESTAMP_TZ = 10;
     private static final int ORACLE_UUID = 11;
+    private static final int ORACLE_INTERVAL = 12;
     private static final List<Type> ORACLE_VALUE_TYPES = ImmutableList.of(
-            BIGINT, DOUBLE, BOOLEAN, DATE, VARCHAR, createDecimalType(38, 2), DOUBLE, createDecimalType(12, 2), createDecimalType(38, 2), TIMESTAMP_NANOS, TIMESTAMP_TZ_NANOS, UuidType.UUID);
+            BIGINT, DOUBLE, BOOLEAN, DATE, VARCHAR, createDecimalType(38, 2), DOUBLE, createDecimalType(12, 2), createDecimalType(38, 2), TIMESTAMP_NANOS, TIMESTAMP_TZ_NANOS, UuidType.UUID, INTERVAL_DAY_TIME);
 
     private final ExecutorService executor = newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-%s"));
     private final ScheduledExecutorService scheduledExecutor = newScheduledThreadPool(2, daemonThreadsNamed(getClass().getSimpleName() + "-scheduledExecutor-%s"));
@@ -395,6 +397,7 @@ public class TestHashAggregationOperatorFlatState
                 oracleAggregation("count_if", true, ORACLE_BOOLEAN),
                 oracleAggregation("sum", true, ORACLE_BIGINT),
                 oracleAggregation("sum", true, ORACLE_DOUBLE),
+                oracleAggregation("sum", true, ORACLE_INTERVAL),
                 oracleAggregation("avg", true, ORACLE_BIGINT),
                 oracleAggregation("avg", true, ORACLE_DOUBLE),
                 oracleAggregation("min", true, ORACLE_BIGINT),
@@ -702,6 +705,7 @@ public class TestHashAggregationOperatorFlatState
                                 random.nextInt(1_000_000) * 1_000,
                                 random.nextBoolean() ? UTC_KEY : getTimeZoneKey("Asia/Kathmandu"));
                         case ORACLE_UUID -> javaUuidToTrinoUuid(new UUID(random.nextLong(), random.nextLong()));
+                        case ORACLE_INTERVAL -> random.nextLong(-1_000_000_000_000L, 1_000_000_000_000L);
                         default -> throw new IllegalArgumentException("Unknown value column: " + value);
                     };
                     boolean isNull = random.nextDouble() < valueNullRates.get(value);

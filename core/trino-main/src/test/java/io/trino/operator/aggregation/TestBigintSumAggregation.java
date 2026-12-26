@@ -14,13 +14,20 @@
 package io.trino.operator.aggregation;
 
 import com.google.common.collect.ImmutableList;
+import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.type.Type;
+import org.junit.jupiter.api.Test;
 
 import java.util.List;
 
+import static io.trino.block.BlockAssertions.createLongsBlock;
+import static io.trino.operator.aggregation.AggregationTestUtils.partialAggregation;
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 
 public class TestBigintSumAggregation
         extends AbstractTestAggregationFunction
@@ -59,5 +66,15 @@ public class TestBigintSumAggregation
     protected List<Type> getFunctionParameterTypes()
     {
         return ImmutableList.of(BIGINT);
+    }
+
+    @Test
+    public void testCombineOverflow()
+    {
+        // each page becomes a partial sum of its own, so the overflow happens when they are combined
+        TestingAggregationFunction sum = functionResolution.getAggregateFunction("sum", fromTypes(BIGINT));
+        assertTrinoExceptionThrownBy(() -> partialAggregation(sum, new Page(createLongsBlock(Long.MAX_VALUE)), new Page(createLongsBlock(1L))))
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("bigint addition overflow: 9223372036854775807 + 1");
     }
 }

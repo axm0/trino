@@ -44,17 +44,10 @@ public final class DoubleSumAggregation
     @CombineFunction
     public static void combine(@AggregationState NullableDoubleState state, @AggregationState NullableDoubleState otherState)
     {
-        if (state.isNull()) {
-            if (otherState.isNull()) {
-                return;
-            }
-            state.set(otherState);
-            return;
-        }
-
-        if (!otherState.isNull()) {
-            state.setValue(state.getValue() + otherState.getValue());
-        }
+        // A null partial state is written as null and skipped before this method is called. The value of an
+        // empty state starts at zero, so adding to it needs no check either.
+        state.setNull(false);
+        state.setValue(state.getValue() + otherState.getValue());
     }
 
     @SqlNullable
