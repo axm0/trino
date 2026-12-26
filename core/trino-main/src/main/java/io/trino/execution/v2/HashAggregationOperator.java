@@ -422,6 +422,9 @@ public final class HashAggregationOperator
     private long trackedPartialBytes;
     private long aggregationInputBytesProcessed;
     private long aggregationInputRowsProcessed;
+    // Whether this operator has the controller's turn to sample, from before it creates
+    // the table until the table is flushed, the controller decides, or the operator closes
+    private boolean sampling;
     // Read by the query budget on any thread; maintained on the driver thread.
     private volatile long reclaimableBytes;
     // A reclaim frees nothing while accumulating a batch, spilling, or draining finish.
@@ -531,7 +534,10 @@ public final class HashAggregationOperator
         if (input.positionCount() == 0) {
             return true;
         }
-        if (builder == null && isPartialAggregationDisabled()) {
+        if (joinsBypass() && !flush(output, false)) {
+            return false;
+        }
+        if (builder == null && bypassOrStartSample()) {
             return bypassBatch(input, output);
         }
         if (canSpill || (partial && budgetSpillMode)) {
@@ -551,7 +557,7 @@ public final class HashAggregationOperator
         // flush, spill, or finish releases it so per-batch reserve/set pairs do not bounce.
         state.set(saturatedAdd(builder.getSizeInMemory(), groupIdsScratchBytes));
         context.waitForMemory();
-        return !builder.isFull() || flush(output, false);
+        return flushOrEnableFromSample(output);
     }
 
     private boolean processSpillable(Batch input, OperatorOutput output)
@@ -587,7 +593,7 @@ public final class HashAggregationOperator
             }
         }
 
-        if (builder == null && isPartialAggregationDisabled()) {
+        if (builder == null && bypassOrStartSample()) {
             return bypassBatch(input, output);
         }
 
@@ -665,7 +671,7 @@ public final class HashAggregationOperator
             if (budgetHit || exceedsPartialBudgetShare(liveBytes)) {
                 return flush(output, true);
             }
-            return !builder.isFull() || flush(output, false);
+            return flushOrEnableFromSample(output);
         }
         if (budgetHit) {
             spillCurrentBuilder(false);
@@ -850,9 +856,37 @@ public final class HashAggregationOperator
         }
     }
 
-    private boolean isPartialAggregationDisabled()
+    // Whether the bypass started while this operator was filling a table, which it
+    // then flushes at once. By default an operator fills its table first.
+    private boolean joinsBypass()
     {
-        return partialAggregationController != null && partialAggregationController.isPartialAggregationDisabled();
+        return builder != null &&
+                !sampling &&
+                partialAggregationController != null &&
+                partialAggregationController.isSingleSampler() &&
+                partialAggregationController.isPartialAggregationDisabled();
+    }
+
+    // Decided when there is no table. Taking the turn to sample starts one despite the bypass.
+    private boolean bypassOrStartSample()
+    {
+        if (sampling || partialAggregationController == null || !partialAggregationController.isPartialAggregationDisabled()) {
+            return false;
+        }
+        sampling = partialAggregationController.tryStartSample();
+        return !sampling;
+    }
+
+    private boolean flushOrEnableFromSample(OperatorOutput output)
+    {
+        if (builder.isFull()) {
+            return flush(output, false);
+        }
+        if (sampling && requireNonNull(partialAggregationController, "partialAggregationController is null")
+                .tryEnableFromSample(aggregationInputBytesProcessed, aggregationInputRowsProcessed, builder.getGroupCount())) {
+            sampling = false;
+        }
+        return true;
     }
 
     private boolean bypassBatch(Batch input, OperatorOutput output)
@@ -1986,9 +2020,16 @@ public final class HashAggregationOperator
             // Feed budget-triggered flushes to the controller once the table reached at least
             // half an output page (or maxPartialMemory if smaller), so tight-cap non-reducing
             // aggregations still bypass while tiny emergency cap-wall flushes stay isolated.
-            if (partialAggregationController != null
-                    && inputRows > 0
-                    && (!budgetTriggered || builderBytes >= Math.min(DEFAULT_MAX_PAGE_SIZE_IN_BYTES / 2, maxPartialMemoryBytes))) {
+            boolean report = inputRows > 0 && (!budgetTriggered || builderBytes >= Math.min(DEFAULT_MAX_PAGE_SIZE_IN_BYTES / 2, maxPartialMemoryBytes));
+            if (!report) {
+                releaseSample();
+            }
+            else if (sampling) {
+                sampling = false;
+                requireNonNull(partialAggregationController, "partialAggregationController is null")
+                        .onSampleFlush(inputBytes, inputRows, groupCount);
+            }
+            else if (partialAggregationController != null) {
                 partialAggregationController.onFlush(
                         inputBytes,
                         inputRows,
@@ -1997,6 +2038,14 @@ public final class HashAggregationOperator
             closeBuilder();
             state.release();
             updatePartialFactoryBytes(0);
+        }
+    }
+
+    private void releaseSample()
+    {
+        if (sampling) {
+            sampling = false;
+            requireNonNull(partialAggregationController, "partialAggregationController is null").releaseSample();
         }
     }
 
@@ -2050,6 +2099,7 @@ public final class HashAggregationOperator
             closed = true;
             activeOperators.decrementAndGet();
         }
+        releaseSample();
         updatePartialFactoryBytes(0);
         reclaimableBytes = 0;
         try (UncheckedCloser closer = UncheckedCloser.create()) {
