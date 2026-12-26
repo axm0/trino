@@ -120,13 +120,12 @@ public class TestAggregation
         Session flat = Session.builder(assertions.getDefaultSession())
                 .setSystemProperty(FLAT_AGGREGATION_STATE_ENABLED, "true")
                 .build();
-        // count(*) gives the sum a second fixed-width aggregation, so the sum's state shares a flat row;
         // the sum wraps past the 128-bit range to a value within the decimal range, so only the
         // overflow counter, kept outside the flat row, makes the query fail
         assertThat(assertions.query(
                 flat,
                 """
-                SELECT k, sum(v), count(*)
+                SELECT k, sum(v)
                 FROM (VALUES
                     (1, DECIMAL '99999999999999999999999999999999999999'),
                     (1, DECIMAL '99999999999999999999999999999999999999'),

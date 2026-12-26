@@ -37,7 +37,7 @@ import static io.airlift.slice.SizeOf.sizeOf;
 import static java.util.Objects.requireNonNull;
 
 /**
- * Adds raw input to aggregations whose flat states are updated together by the generated loops of
+ * Adds raw input to aggregations whose flat states are updated by the generated loops of
  * a {@link CompiledFusedUpdate}, two loops per batch of aggregations. Each aggregation selects its
  * arguments and positions as it does on its own, so a fused update adds exactly the positions the
  * aggregations would.
@@ -105,14 +105,19 @@ final class FusedAggregationUpdate
     /**
      * Returns a new array of a page's prepared inputs for the aggregations over the flat rows: one
      * input, first, that adds the members' raw inputs together, then the other inputs in order.
-     * The fused input is valid until the next call.
+     * The fused input is valid until the next call. Returns empty if the update has one member, and
+     * it does not select every position: its own loop visits only the selected positions, where the
+     * generated loop would test the selection byte of each one.
      */
-    PageInput[] fuse(PageInput[] pageInputs, int positionCount)
+    Optional<PageInput[]> fuse(PageInput[] pageInputs, int positionCount)
     {
         RawInput[] memberInputs = new RawInput[memberIndexes.size()];
         for (int member = 0; member < memberInputs.length; member++) {
             // the members take raw input
             memberInputs[member] = (RawInput) pageInputs[memberIndexes.get(member)];
+        }
+        if (memberInputs.length == 1 && !memberInputs[0].mask().isSelectAll()) {
+            return Optional.empty();
         }
 
         PageInput[] fusedInputs = new PageInput[otherIndexes.length + 1];
@@ -120,7 +125,7 @@ final class FusedAggregationUpdate
         for (int other = 0; other < otherIndexes.length; other++) {
             fusedInputs[other + 1] = pageInputs[otherIndexes[other]];
         }
-        return fusedInputs;
+        return Optional.of(fusedInputs);
     }
 
     private PageInput fuseMembers(RawInput[] memberInputs, int positionCount)

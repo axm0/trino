@@ -565,15 +565,14 @@ public class BenchmarkHashAndStreamingAggregationOperators
                 operator.addInput(context.getPages().getFirst());
                 InMemoryHashAggregationBuilder aggregationBuilder = (InMemoryHashAggregationBuilder) operator.getAggregationBuilder();
                 assertThat(aggregationBuilder.getStateRows().isPresent()).isEqualTo(flatAggregationState);
-                // and, with both flags on, every one but min and max is a member of the fused update,
-                // which needs at least two such aggregations
+                // and, with both flags on, every one but min and max is a member of the fused update
                 int fusedAggregations = 0;
                 if (flatAggregationState && fusedAggregationUpdate) {
                     fusedAggregations = switch (aggregations) {
                         case "count_sum", "mix4" -> 2;
                         case "mix10" -> 8;
                         case "decimal" -> 3;
-                        case "object_min_max" -> 0;
+                        case "object_min_max" -> 1;
                         default -> throw new IllegalArgumentException(aggregations);
                     };
                 }

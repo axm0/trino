@@ -32,11 +32,13 @@ import io.trino.operator.aggregation.state.FlatStateRows;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.LongTimestampWithTimeZone;
+import io.trino.spi.type.SqlDecimal;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spi.type.UuidType;
@@ -58,6 +60,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.function.IntFunction;
 import java.util.stream.IntStream;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
@@ -74,6 +77,7 @@ import static io.trino.memory.context.CoarseGrainLocalMemoryContext.DEFAULT_GRAN
 import static io.trino.operator.OperatorAssertion.toPages;
 import static io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder.MAX_CACHED_STATE_ROWS_BYTES;
 import static io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder.STATE_ROWS_STRIP_POSITIONS;
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -94,6 +98,7 @@ import static io.trino.sql.planner.plan.AggregationNode.Step.INTERMEDIATE;
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
+import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static java.lang.Math.max;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
@@ -230,6 +235,81 @@ public class TestHashAggregationOperatorFlatState
         assertThat(fusedUpdates).as("iterations that fuse flat state updates").isGreaterThanOrEqualTo(ORACLE_ITERATIONS / 4);
     }
 
+    // a decimal sum has flat state even on its own when it adds raw input, and the counter of its overflows of the
+    // 128-bit range, which is outside the flat rows, passes through partial output and spills
+    @Test
+    public void testDecimalSumAlone()
+    {
+        int groupCount = 1_000;
+        BigInteger maxDecimal = MAX_UNSCALED_DECIMAL.toBigInteger();
+        // the first page takes the sum of each group past the range, and the second takes it back to the group's number
+        Page overflowing = createHugeDecimalPage(groupCount, _ -> maxDecimal, _ -> maxDecimal);
+        List<Page> input = ImmutableList.of(
+                overflowing,
+                createHugeDecimalPage(groupCount, _ -> maxDecimal.negate(), group -> BigInteger.valueOf(group).subtract(maxDecimal)));
+        // three times the largest decimal wraps around to a valid decimal, so only the counter tells that the sum is too large
+        List<Page> overflowingInput = ImmutableList.of(overflowing, createHugeDecimalPage(groupCount, _ -> maxDecimal, _ -> BigInteger.ZERO));
+        List<List<Object>> expected = IntStream.range(0, groupCount)
+                .mapToObj(group -> List.<Object>of((long) group, new SqlDecimal(BigInteger.valueOf(group), 38, 2)))
+                .collect(toImmutableList());
+
+        ImmutableList.Builder<OracleCase> oracleCases = ImmutableList.builder();
+        for (OracleSpill spill : OracleSpill.SETTINGS) {
+            oracleCases.add(createDecimalSumCase(groupCount, input.size(), ImmutableList.of(SINGLE), false, spill));
+        }
+        // partial aggregation does not spill, and final aggregation has no flat state for a single sum
+        OracleSpill noSpill = new OracleSpill(false, false, 0, 0);
+        for (boolean flushPartialEveryPage : new boolean[] {false, true}) {
+            oracleCases.add(createDecimalSumCase(groupCount, input.size(), ImmutableList.of(PARTIAL, FINAL), flushPartialEveryPage, noSpill));
+        }
+
+        for (OracleCase oracleCase : oracleCases.build()) {
+            DummySpillerFactory spillerFactory = new DummySpillerFactory();
+            assertEqualsIgnoreOrder(runOracleCase(oracleCase, input, true, true, spillerFactory), expected);
+            assertThat(spillerFactory.getSpillsCount() > 0).isEqualTo(oracleCase.spill().enabled());
+            assertTrinoExceptionThrownBy(() -> runOracleCase(oracleCase, overflowingInput, true, true, new DummySpillerFactory()))
+                    .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE);
+        }
+    }
+
+    private static OracleCase createDecimalSumCase(int groupCount, int pageCount, List<Step> steps, boolean flushPartialEveryPage, OracleSpill spill)
+    {
+        return new OracleCase(
+                ImmutableList.of(BIGINT),
+                false,
+                groupCount,
+                4 * groupCount,
+                pageCount,
+                ImmutableList.of(),
+                0,
+                ImmutableList.of(oracleAggregation("sum", true, ORACLE_HUGE_DECIMAL)),
+                ImmutableList.of(-1),
+                steps,
+                flushPartialEveryPage,
+                spill,
+                0);
+    }
+
+    // two rows for each group, with the key and value columns of the oracle, all null but the huge decimal
+    private static Page createHugeDecimalPage(int groupCount, IntFunction<BigInteger> firstValue, IntFunction<BigInteger> secondValue)
+    {
+        BlockBuilder keys = BIGINT.createFixedSizeBlockBuilder(2 * groupCount);
+        BlockBuilder values = ORACLE_VALUE_TYPES.get(ORACLE_HUGE_DECIMAL).createBlockBuilder(null, 2 * groupCount);
+        for (int group = 0; group < groupCount; group++) {
+            for (IntFunction<BigInteger> value : ImmutableList.of(firstValue, secondValue)) {
+                BIGINT.writeLong(keys, group);
+                writeNativeValue(ORACLE_VALUE_TYPES.get(ORACLE_HUGE_DECIMAL), values, Int128.valueOf(value.apply(group)));
+            }
+        }
+        Block[] blocks = new Block[1 + ORACLE_VALUE_TYPES.size()];
+        blocks[0] = keys.build();
+        for (int channel = 1; channel < blocks.length; channel++) {
+            blocks[channel] = RunLengthEncodedBlock.create(ORACLE_VALUE_TYPES.get(channel - 1), null, 2 * groupCount);
+        }
+        blocks[1 + ORACLE_HUGE_DECIMAL] = values.build();
+        return new Page(blocks);
+    }
+
     private List<List<Object>> runOracleCase(
             OracleCase oracleCase,
             List<Page> input,
@@ -308,7 +388,7 @@ public class TestHashAggregationOperatorFlatState
     private static List<OracleAggregation> createOracleAggregationPool()
     {
         List<OracleAggregation> pool = ImmutableList.of(
-                // every state is fixed-width, so these share flat rows
+                // every state is fixed-width, so these can share flat rows
                 oracleAggregation("count", true),
                 oracleAggregation("count", true, ORACLE_BIGINT),
                 oracleAggregation("count", true, ORACLE_VARCHAR),
@@ -508,7 +588,7 @@ public class TestHashAggregationOperatorFlatState
             List<OracleAggregation> candidates = pool.stream()
                     .filter(aggregation -> steps.size() == 1 || aggregation.kind() == OracleAggregationKind.PLAIN)
                     .collect(toImmutableList());
-            int aggregationCount = 2 + random.nextInt(11);
+            int aggregationCount = 1 + random.nextInt(12);
             ImmutableList.Builder<OracleAggregation> aggregations = ImmutableList.builder();
             ImmutableList.Builder<Integer> masks = ImmutableList.builder();
             for (int i = 0; i < aggregationCount; i++) {
@@ -539,13 +619,13 @@ public class TestHashAggregationOperatorFlatState
                     random.nextLong());
         }
 
-        // flat rows are built only for two or more flat aggregations
+        // two or more flat aggregations always use flat rows
         boolean sharesFlatRows()
         {
             return aggregations.stream().filter(OracleAggregation::flat).count() >= 2;
         }
 
-        // two or more aggregations fuse their updates, and the flat rows of every group fit in cache
+        // two or more aggregations always fuse their updates while the flat rows of every group fit in cache
         boolean fusesFlatStateUpdates()
         {
             return aggregations.stream().filter(OracleAggregation::fuses).count() >= 2 && flatStateRowsBytes() <= MAX_CACHED_STATE_ROWS_BYTES;

@@ -56,6 +56,7 @@ import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.metrics.Metric;
 import io.trino.spi.metrics.Metrics;
 import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.Int128;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spiller.Spiller;
@@ -116,12 +117,14 @@ import static io.trino.operator.OperatorAssertion.toPagesPartial;
 import static io.trino.operator.SpillMetrics.SPILL_COUNT_METRIC_NAME;
 import static io.trino.operator.SpillMetrics.SPILL_DATA_SIZE;
 import static io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder.MAX_CACHED_STATE_ROWS_BYTES;
+import static io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder.toTypes;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
 import static io.trino.spi.connector.SortOrder.DESC_NULLS_LAST;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DateType.DATE;
+import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
@@ -149,6 +152,7 @@ public class TestHashAggregationOperator
 {
     private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution();
 
+    private static final Type LONG_DECIMAL = createDecimalType(38, 2);
     private static final TestingAggregationFunction LONG_AVERAGE = FUNCTION_RESOLUTION.getAggregateFunction("avg", fromTypes(BIGINT));
     private static final TestingAggregationFunction LONG_SUM = FUNCTION_RESOLUTION.getAggregateFunction("sum", fromTypes(BIGINT));
     private static final TestingAggregationFunction COUNT = FUNCTION_RESOLUTION.getAggregateFunction("count", ImmutableList.of());
@@ -1364,11 +1368,25 @@ public class TestHashAggregationOperator
         // two fixed-width aggregations share flat rows, the varchar one keeps its own state
         assertStateRows(ImmutableList.of(longMin, varcharMax, longSum), true, ImmutableSet.of(0, 2));
         assertStateRows(ImmutableList.of(longMin, varcharMax, longSum), false, ImmutableSet.of());
-        // a single fixed-width aggregation keeps its own state
-        assertStateRows(ImmutableList.of(longMin, varcharMax), true, ImmutableSet.of());
+        // a single one uses flat rows only if the generated loops update several fields of its state
+        assertStateRows(ImmutableList.of(longSum, varcharMax), true, ImmutableSet.of(0));
+        // no generated loops, by the session property or because the input is intermediate
+        assertStateRows(SINGLE, ImmutableList.of(longSum), true, false, ImmutableSet.of());
+        assertStateRows(FINAL, ImmutableList.of(LONG_SUM.createAggregatorFactory(FINAL, ImmutableList.of(0), OptionalInt.empty())), true, true, ImmutableSet.of());
+        // one field
+        assertStateRows(ImmutableList.of(COUNT.createAggregatorFactory(SINGLE, ImmutableList.of(), OptionalInt.empty()), varcharMax), true, ImmutableSet.of());
+        // InOut states, which the generated loops do not update
+        assertStateRows(ImmutableList.of(fusedAggregation("max", BIGINT, 0)), true, ImmutableSet.of());
+        assertStateRows(ImmutableList.of(fusedAggregation("max", LONG_DECIMAL, 2)), true, ImmutableSet.of());
     }
 
     private void assertStateRows(List<AggregatorFactory> aggregatorFactories, boolean flatAggregationState, Set<Integer> flatAggregations)
+            throws Exception
+    {
+        assertStateRows(SINGLE, aggregatorFactories, flatAggregationState, true, flatAggregations);
+    }
+
+    private void assertStateRows(Step step, List<AggregatorFactory> aggregatorFactories, boolean flatAggregationState, boolean fusedAggregationUpdate, Set<Integer> flatAggregations)
             throws Exception
     {
         HashAggregationOperatorFactory operatorFactory = new HashAggregationOperatorFactory(
@@ -1377,7 +1395,7 @@ public class TestHashAggregationOperator
                 ImmutableList.of(BIGINT),
                 Ints.asList(0),
                 ImmutableList.of(),
-                SINGLE,
+                step,
                 aggregatorFactories,
                 OptionalInt.empty(),
                 100_000,
@@ -1386,7 +1404,7 @@ public class TestHashAggregationOperator
                 fusedAggregationCompiler,
                 Optional.empty());
 
-        DriverContext driverContext = createDriverContext(Integer.MAX_VALUE, flatAggregationState);
+        DriverContext driverContext = createDriverContext(Integer.MAX_VALUE, flatAggregationState, fusedAggregationUpdate);
         try (Operator operator = operatorFactory.createOperator(driverContext)) {
             addSequencePages(operator, 0, 500);
             InMemoryHashAggregationBuilder aggregationBuilder = (InMemoryHashAggregationBuilder) ((HashAggregationOperator) operator).getAggregationBuilder();
@@ -1404,7 +1422,7 @@ public class TestHashAggregationOperator
             for (int i = 0; i < aggregatorFactories.size(); i++) {
                 long aggregatorSize = aggregationBuilder.getGroupedAggregators().get(i).getEstimatedSize();
                 if (flatAggregations.contains(i)) {
-                    // a flat state lives in the shared rows, which the builder counts once
+                    // a flat state lives in the rows, which the builder counts once
                     assertThat(aggregatorSize).isEqualTo(initialAggregatorSizes[i]);
                 }
                 else {
@@ -1430,7 +1448,7 @@ public class TestHashAggregationOperator
     {
         for (int group = fromGroup; group < toGroup; group += 500) {
             assertThat(operator.needsInput()).isTrue();
-            operator.addInput(rowPagesBuilder(BIGINT, VARCHAR).addSequencePage(500, group, group + 100).buildPage());
+            operator.addInput(rowPagesBuilder(BIGINT, VARCHAR, LONG_DECIMAL).addSequencePage(500, group, group + 100, group).buildPage());
         }
     }
 
@@ -1506,16 +1524,52 @@ public class TestHashAggregationOperator
         }
     }
 
+    @Test
+    public void testFusedUpdateOfOneAggregation()
+            throws Exception
+    {
+        TestingAggregationFunction decimalSum = FUNCTION_RESOLUTION.getAggregateFunction("sum", fromTypes(LONG_DECIMAL));
+        AggregatorFactory sum = decimalSum.createAggregatorFactory(SINGLE, ImmutableList.of(7), OptionalInt.empty());
+        AggregatorFactory filteredSum = decimalSum.createAggregatorFactory(SINGLE, ImmutableList.of(7), OptionalInt.of(5));
+
+        // the decimal channel has no nulls, so sum adds every position, and both pages are fused
+        assertFusedUpdate(ImmutableList.of(sum), ImmutableList.of(0), 2);
+        // min does not fuse, so the nulls of its bigint channel do not matter
+        assertFusedUpdate(ImmutableList.of(fusedAggregation("min", BIGINT, 1), sum), ImmutableList.of(1), 2);
+        // the only member adds its input itself if it skips positions, here for the filter, and then for the nulls of the
+        // bigint channel, so no page is fused
+        assertFusedUpdate(ImmutableList.of(filteredSum), ImmutableList.of(0), 0);
+        assertFusedUpdate(ImmutableList.of(fusedAggregation("sum", BIGINT, 1)), ImmutableList.of(0), 0);
+    }
+
+    private void assertFusedUpdate(List<AggregatorFactory> aggregatorFactories, List<Integer> fusedBatch, int fusedPageCount)
+            throws Exception
+    {
+        HashAggregationOperatorFactory operatorFactory = aggregationOperatorFactory(SINGLE, aggregatorFactories, 100);
+        List<Page> input = ImmutableList.of(fusedAggregationPage(1_000, 100, 0, true), fusedAggregationPage(2_000, 1_000, 1, true));
+        List<Type> outputTypes = toTypes(ImmutableList.of(BIGINT), aggregatorFactories);
+        MaterializedResult expected = toMaterializedResult(outputTypes, toPages(operatorFactory, createDriverContext(Integer.MAX_VALUE, false), input, true, false));
+
+        DriverContext driverContext = createDriverContext(Integer.MAX_VALUE, true, true);
+        try (Operator operator = operatorFactory.createOperator(driverContext)) {
+            input.forEach(operator::addInput);
+            InMemoryHashAggregationBuilder aggregationBuilder = (InMemoryHashAggregationBuilder) ((HashAggregationOperator) operator).getAggregationBuilder();
+            assertThat(aggregationBuilder.getFusedBatches()).isEqualTo(ImmutableList.of(fusedBatch));
+            assertThat(aggregationBuilder.getFusedPageCount()).isEqualTo(fusedPageCount);
+            assertPagesEqualIgnoreOrder(driverContext, finishOperator(operator), expected);
+        }
+    }
+
     private static AggregatorFactory fusedAggregation(String name, Type argumentType, int channel)
     {
         return FUNCTION_RESOLUTION.getAggregateFunction(name, fromTypes(argumentType))
                 .createAggregatorFactory(SINGLE, ImmutableList.of(channel), OptionalInt.empty());
     }
 
-    // key, bigint, double, boolean, varchar, filter, and real columns
+    // key, bigint, double, boolean, varchar, filter, real, and decimal columns
     private static Page fusedAggregationPage(int positionCount, int groupCount, int seed, boolean filter)
     {
-        PageBuilder pageBuilder = new PageBuilder(ImmutableList.of(BIGINT, BIGINT, DOUBLE, BOOLEAN, VARCHAR, BOOLEAN, REAL));
+        PageBuilder pageBuilder = new PageBuilder(ImmutableList.of(BIGINT, BIGINT, DOUBLE, BOOLEAN, VARCHAR, BOOLEAN, REAL, LONG_DECIMAL));
         for (int position = 0; position < positionCount; position++) {
             int row = position * 7_919 + seed;
             pageBuilder.declarePosition();
@@ -1531,6 +1585,7 @@ public class TestHashAggregationOperator
             VARCHAR.writeSlice(pageBuilder.getBlockBuilder(4), utf8Slice("value-" + row % 100));
             BOOLEAN.writeBoolean(pageBuilder.getBlockBuilder(5), filter && row % 2 == 0);
             REAL.writeFloat(pageBuilder.getBlockBuilder(6), (row % 991) * 0.25f);
+            LONG_DECIMAL.writeObject(pageBuilder.getBlockBuilder(7), Int128.valueOf(row % 983 - 491));
         }
         return pageBuilder.build();
     }

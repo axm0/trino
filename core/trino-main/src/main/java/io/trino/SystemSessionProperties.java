@@ -1175,12 +1175,12 @@ public final class SystemSessionProperties
                         false),
                 booleanProperty(
                         FLAT_AGGREGATION_STATE_ENABLED,
-                        "Store the fixed-width state of hash aggregations with at least two fixed-width aggregations flat, in one row per group",
+                        "Store fixed-width states of hash aggregations in one flat row per group where that is expected to help",
                         featuresConfig.isFlatAggregationStateEnabled(),
                         false),
                 booleanProperty(
                         FUSED_AGGREGATION_UPDATE_ENABLED,
-                        "Update the flat state of several grouped aggregations together in generated loops",
+                        "Update the flat states of grouped aggregations in generated loops",
                         featuresConfig.isFusedAggregationUpdateEnabled(),
                         false),
                 booleanProperty(
