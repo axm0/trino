@@ -1009,6 +1009,29 @@ public class TestDeltaLakeBasic
     }
 
     @Test
+    void testCheckpointAfterDropColumn()
+    {
+        try (TestTable table = newTrinoTable("test_checkpoint_after_drop_column", "(a int, b int, c int) WITH (column_mapping_mode = 'name', checkpoint_interval = 2)")) {
+            Path tableLocation = Path.of(getTableLocation(table.getName()).replace("file://", ""));
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, 10, 100)", 1);
+
+            // statistics of the dropped column are in the JSON log
+            assertUpdate("ALTER TABLE " + table.getName() + " DROP COLUMN a");
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (20, 200)", 1);
+            assertThat(tableLocation.resolve("_delta_log/00000000000000000003.checkpoint.parquet")).exists();
+
+            // statistics of the dropped column are in the previous checkpoint
+            assertUpdate("ALTER TABLE " + table.getName() + " DROP COLUMN b");
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES 300", 1);
+            assertThat(tableLocation.resolve("_delta_log/00000000000000000005.checkpoint.parquet")).exists();
+
+            // statistics of the remaining column are preserved
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '" + table.getName() + "')");
+            assertQuery("SHOW STATS FOR " + table.getName(), "VALUES ('c', null, 3.0, 0.0, null, 100, 300), (null, null, null, null, 3.0, null, null)");
+        }
+    }
+
+    @Test
     void testWriteCheckpointOnSchemaChange()
     {
         try (TestTable table = newTrinoTable("test_write_checkpoint_on_schema_change", "(x int) WITH (checkpoint_interval = 2)")) {

@@ -564,6 +564,8 @@ public class CheckpointWriter
                             RowType.Field::getType));
 
                     return values.entrySet().stream()
+                            // Skip columns dropped after the statistics were collected
+                            .filter(entry -> fieldTypes.containsKey(entry.getKey()))
                             .collect(toMap(
                                     Entry::getKey,
                                     entry -> {
