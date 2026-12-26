@@ -27,17 +27,28 @@ public final class V2SessionProperties
         implements SystemSessionPropertiesProvider
 {
     public static final String V2_EXECUTION_ENABLED = "v2_execution_enabled";
+    public static final String V2_FAST_PARTIAL_AGGREGATION_BYPASS = "v2_fast_partial_aggregation_bypass";
 
     private final List<PropertyMetadata<?>> sessionProperties = ImmutableList.of(
             booleanProperty(
                     V2_EXECUTION_ENABLED,
                     "Use the experimental V2 execution engine for supported tasks",
                     true,
+                    false),
+            booleanProperty(
+                    V2_FAST_PARTIAL_AGGREGATION_BYPASS,
+                    "Bypass partial aggregations that do not reduce rows without running their accumulators",
+                    true,
                     false));
 
     public static boolean isV2ExecutionEnabled(Session session)
     {
         return session.getSystemProperty(V2_EXECUTION_ENABLED, Boolean.class);
+    }
+
+    public static boolean isV2FastPartialAggregationBypassEnabled(Session session)
+    {
+        return session.getSystemProperty(V2_FAST_PARTIAL_AGGREGATION_BYPASS, Boolean.class);
     }
 
     @Override

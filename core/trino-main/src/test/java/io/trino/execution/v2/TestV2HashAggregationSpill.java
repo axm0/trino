@@ -2923,7 +2923,8 @@ final class TestV2HashAggregationSpill
                 HASH_STRATEGY_COMPILER,
                 storage,
                 Optional.empty(),
-                true);
+                true,
+                ImmutableList.of());
 
         List<Page> actual = new ArrayList<>();
         Map<String, Metric<?>> metrics;
@@ -3012,7 +3013,8 @@ final class TestV2HashAggregationSpill
                 HASH_STRATEGY_COMPILER,
                 storage,
                 Optional.empty(),
-                true);
+                true,
+                ImmutableList.of());
 
         DriverContext driver = task.addPipelineContext(0, true, true, false).addDriverContext();
         ExecutionContext context = executionContext(driver, 0, PLAN_NODE_ID, HashAggregationOperator.class.getSimpleName(), syncControl());
