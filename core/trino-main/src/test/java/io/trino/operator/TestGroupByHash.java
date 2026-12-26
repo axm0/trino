@@ -46,10 +46,12 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
+import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.SizeOf.sizeOfCharArray;
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
+import static io.airlift.slice.SizeOf.sizeOfLongArray;
 import static io.trino.block.BlockAssertions.createIntsBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
@@ -472,6 +474,126 @@ public class TestGroupByHash
         }
     }
 
+    @Test
+    public void testDenseCombinationLookupOfFarKey()
+    {
+        Page page = createCombinationsPage().getRegion(0, 60_000);
+        int[] groupIds = IntStream.range(0, page.getPositionCount()).map(position -> position / 2).toArray();
+        FlatGroupByHash groupByHash = createTwoKeyGroupByHash();
+        assertThat(getGroupIds(groupByHash, page)).isEqualTo(groupIds);
+        assertThat(groupByHash.getDenseSlotCount()).isEqualTo(32_768);
+        long sizeWithLookup = groupByHash.getEstimatedSize();
+
+        // the output does not need the lookup
+        FlatGroupByHash released = (FlatGroupByHash) groupByHash.copy();
+        assertThat(released.getDenseSlotCount()).isEqualTo(32_768);
+        released.startReleasingOutput();
+        assertThat(released.getDenseSlotCount()).isZero();
+
+        // the lookup is dropped at a key that is too far from the others, here one with the low bits of another key
+        assertThat(getGroupIds(groupByHash, new Page(createIntsBlock(1), createLongsBlock((1L << 32) + 1)))).containsExactly(30_000);
+        assertThat(groupByHash.getDenseSlotCount()).isZero();
+        // the hash table has its own buffer, for the hashes of a batch
+        assertThat(groupByHash.getEstimatedSize()).isLessThan(sizeWithLookup - sizeOfCharArray(32_768) + sizeOfLongArray(1024));
+        assertThat(getGroupIds(groupByHash, page)).isEqualTo(groupIds);
+    }
+
+    @Test
+    public void testDenseCombinationLookupOfTooManyGroups()
+    {
+        // the lookup does not have the groups of the first page, so there can be more groups than it can number
+        FlatGroupByHash groupByHash = createTwoKeyGroupByHash();
+        Page encoded = new Page(RunLengthEncodedBlock.create(createIntsBlock(1_000_000), 100), createLongSequenceBlock(0, 100));
+        int[] encodedGroupIds = IntStream.range(0, 100).toArray();
+        assertThat(getGroupIds(groupByHash, encoded)).isEqualTo(encodedGroupIds);
+
+        // the last batch passes the limit, and the next page drops the lookup
+        Page combinations = createCombinationsPage();
+        int[] groupIds = IntStream.range(0, combinations.getPositionCount()).map(position -> 100 + position / 2).toArray();
+        assertThat(getGroupIds(groupByHash, combinations)).isEqualTo(groupIds);
+        assertThat(groupByHash.getDenseSlotCount()).isEqualTo(65_536);
+        assertThat(getGroupIds(groupByHash, combinations)).isEqualTo(groupIds);
+        assertThat(groupByHash.getDenseSlotCount()).isZero();
+        assertThat(getGroupIds(groupByHash, encoded)).isEqualTo(encodedGroupIds);
+    }
+
+    /**
+     * Creates every combination of two columns, which have null and 255 keys each, twice in a row.
+     */
+    private static Page createCombinationsPage()
+    {
+        BlockBuilder firstBuilder = INTEGER.createBlockBuilder(null, 131_072);
+        BlockBuilder secondBuilder = BIGINT.createBlockBuilder(null, 131_072);
+        for (int combination = 0; combination < 65_536; combination++) {
+            for (int i = 0; i < 2; i++) {
+                appendNullOrLong(INTEGER, firstBuilder, combination >> 8);
+                appendNullOrLong(BIGINT, secondBuilder, combination & 0xFF);
+            }
+        }
+        return new Page(firstBuilder.build(), secondBuilder.build());
+    }
+
+    @Test
+    public void testDenseCombinationLookupFreeSlotsDoNotCount()
+    {
+        // 17 * 2,000 keys get 32 * 2,048 slots, and another key below them fits when only the slots in use count
+        FlatGroupByHash groupByHash = createTwoKeyGroupByHash();
+        Page page = new Page(
+                createIntsBlock(IntStream.range(0, 2_000).map(position -> position % 17).boxed().toList()),
+                createLongSequenceBlock(0, 2_000));
+        // as many rows as there are slots, so that the lookup can be built again
+        for (int rows = 0; rows < 65_536; rows += page.getPositionCount()) {
+            getGroupIds(groupByHash, page);
+        }
+        assertThat(groupByHash.getDenseSlotCount()).isEqualTo(65_536);
+        assertThat(getGroupIds(groupByHash, new Page(createIntsBlock(-1), createLongsBlock(0)))).containsExactly(2_000);
+        assertThat(groupByHash.getDenseSlotCount()).isEqualTo(65_536);
+    }
+
+    @Test
+    public void testDenseCombinationLookupRarelyRebuilt()
+    {
+        // the first page gets 2 * 128 slots, and the hash table finds the far key until the lookup has seen as many rows
+        Page nearKeys = new Page(createIntsBlock(nCopies(100, 0)), createLongSequenceBlock(0, 100));
+        Page farKey = new Page(createIntsBlock(0), createLongsBlock(1_000));
+        FlatGroupByHash groupByHash = createTwoKeyGroupByHash();
+        for (int expectedSlotCount : new int[] {256, 256, 2 * 1_024}) {
+            getGroupIds(groupByHash, nearKeys);
+            assertThat(getGroupIds(groupByHash, farKey)).containsExactly(100);
+            assertThat(groupByHash.getDenseSlotCount()).isEqualTo(expectedSlotCount);
+        }
+
+        // one column has a new key in every page, until there are too many combinations
+        groupByHash = createTwoKeyGroupByHash();
+        Block flags = createIntsBlock(0, 1, 0, 1, 0, 1, 0, 1);
+        List<Integer> slotCounts = new ArrayList<>();
+        for (int key = 0; key < 25_000; key++) {
+            Block keys = createLongsBlock(nCopies(flags.getPositionCount(), (long) key));
+            assertThat(getGroupIds(groupByHash, new Page(flags, keys))).startsWith(key * 2, key * 2 + 1);
+            int slotCount = groupByHash.getDenseSlotCount();
+            if (slotCounts.isEmpty() || slotCounts.getLast() != slotCount) {
+                slotCounts.add(slotCount);
+            }
+        }
+        // the slots double up to 4 * 16,384, then the key gets as many as still fit, 3 * 21,845, and at last the lookup is dropped
+        assertThat(slotCounts).containsExactly(8, 16, 32, 64, 128, 256, 512, 1_024, 2_048, 4_096, 8_192, 16_384, 32_768, 65_536, 65_535, 0);
+    }
+
+    private static void appendNullOrLong(Type type, BlockBuilder blockBuilder, int value)
+    {
+        if (value == 0) {
+            blockBuilder.appendNull();
+        }
+        else {
+            type.writeLong(blockBuilder, value);
+        }
+    }
+
+    private static FlatGroupByHash createTwoKeyGroupByHash()
+    {
+        return new FlatGroupByHash(ImmutableList.of(INTEGER, BIGINT), false, 1, true, new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators())), NOOP);
+    }
+
     /**
      * Compares the groups of random keys with a map. The range of the keys moves from page to page, and sometimes jumps or touches
      * an end of the type.
@@ -480,14 +602,18 @@ public class TestGroupByHash
     public void testRandomIntegerKeys()
     {
         FlatHashStrategyCompiler hashStrategyCompiler = new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators()));
-        for (int seed = 0; seed < 1_000; seed++) {
+        for (int seed = 0; seed < 2_000; seed++) {
             testRandomIntegerKeys(new Random(seed), hashStrategyCompiler);
         }
     }
 
     private static void testRandomIntegerKeys(Random random, FlatHashStrategyCompiler hashStrategyCompiler)
     {
-        List<RandomKeys> columns = ImmutableList.of(new RandomKeys(random, 1 << random.nextInt(16)));
+        // small enough ranges for the dense lookup of several keys, most of the time
+        int columnCount = 1 + random.nextInt(3);
+        List<RandomKeys> columns = Stream.generate(() -> new RandomKeys(random, 1 << random.nextInt(16 / columnCount)))
+                .limit(columnCount)
+                .collect(toImmutableList());
         List<Type> types = columns.stream().map(RandomKeys::type).collect(toImmutableList());
         // refuses some of the requests for memory
         AtomicBoolean refused = new AtomicBoolean();

@@ -88,6 +88,11 @@ record KeyRange(long first, long last)
         return isEmpty() ? 0 : toIntExact(last - first + 1);
     }
 
+    public boolean contains(KeyRange other)
+    {
+        return first <= other.first && other.last <= last;
+    }
+
     public KeyRange union(KeyRange other)
     {
         return new KeyRange(min(first, other.first), max(last, other.last));
@@ -95,8 +100,9 @@ record KeyRange(long first, long last)
 
     /**
      * Adds unused keys until the range has {@code newSize} keys, so that keys which move a little with every page do not outgrow
-     * it each time. They go to the side on which the range has grown from {@code previous}. The range gets fewer keys when it
-     * reaches the end of the values that {@code block} can hold.
+     * it each time. They go to the side on which the range has outgrown {@code previous}, or if it has not, to the side on which
+     * {@code previous} has more keys to spare. The range gets fewer keys when it reaches the end of the values that {@code block}
+     * can hold.
      */
     public KeyRange expand(int newSize, KeyRange previous, ValueBlock block)
     {
@@ -108,7 +114,10 @@ record KeyRange(long first, long last)
             default -> throw new IllegalArgumentException("Unexpected block: " + block.getClass().getName());
         };
         long unusedKeys = newSize - size();
-        if (first < previous.first && last == previous.last) {
+        boolean isOutgrownBelow = first < previous.first;
+        boolean isOutgrownAbove = last > previous.last;
+        boolean hasMoreToSpareBelow = first - previous.first > previous.last - last;
+        if (!isOutgrownAbove && (isOutgrownBelow || hasMoreToSpareBelow)) {
             return new KeyRange(first - minUnsigned(unusedKeys, first - possibleKeys.first), last);
         }
         return new KeyRange(first, last + minUnsigned(unusedKeys, possibleKeys.last - last));
