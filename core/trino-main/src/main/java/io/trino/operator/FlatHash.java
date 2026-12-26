@@ -13,6 +13,7 @@
  */
 package io.trino.operator;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.trino.spi.BlocksHash;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
@@ -57,6 +58,13 @@ public final class FlatHash
     private static final long CONTROL_HIGH_BITS = 0x80_80_80_80_80_80_80_80L;
     private static final long CONTROL_LOW_BITS = 0x01_01_01_01_01_01_01_01L;
 
+    // The positions to probe together in a large table: enough for many cache misses to overlap, and few enough that what they
+    // load is still in the L1 cache when the batch ends.
+    private static final int LARGE_TABLE_BATCH_SIZE = 128;
+    // about the L2 cache of a core, beyond which most probes miss it on the directory and again on the record
+    private static final long MAX_SMALL_TABLE_BYTES = 1024 * 1024;
+    private static final int NO_GROUP = -1;
+
     private static final VarHandle LONG_HANDLE = MethodHandles.byteArrayViewVarHandle(long[].class, LITTLE_ENDIAN);
 
     private final FlatHashStrategy flatHashStrategy;
@@ -73,6 +81,8 @@ public final class FlatHash
     // For each slab of records, the variable width chunk that was open before its first record was added. The records of a
     // slab have no data in earlier chunks. Null when there is no variable width data.
     private int[] slabFirstChunks;
+    // reusable array for the group id of each position in a batch, or null until the table is large
+    private int[] batchGroupIds;
 
     private long temporaryRehashRetainedSize;
     private int capacity;
@@ -123,6 +133,7 @@ public final class FlatHash
         this.nextGroupId = other.nextGroupId;
         this.maxFill = other.maxFill;
         this.directory = other.directory == null ? null : Arrays.copyOf(other.directory, other.directory.length);
+        this.batchGroupIds = other.batchGroupIds == null ? null : other.batchGroupIds.clone();
     }
 
     @Override
@@ -134,7 +145,22 @@ public final class FlatHash
                 temporaryRehashRetainedSize,
                 sizeOf(directory),
                 sizeOf(slabFirstChunks),
+                sizeOf(batchGroupIds),
                 variableWidthData == null ? 0 : variableWidthData.getRetainedSizeBytes());
+    }
+
+    /**
+     * Whether the table has outgrown the cache, so that {@link #putBatchIfAbsent} is faster than one probe after the other.
+     */
+    private boolean isLarge()
+    {
+        return getEstimatedSize() > MAX_SMALL_TABLE_BYTES;
+    }
+
+    @VisibleForTesting
+    boolean hasProbedInBatches()
+    {
+        return batchGroupIds != null;
     }
 
     public int size()
@@ -157,6 +183,7 @@ public final class FlatHash
     {
         checkState(!isReleasingOutput(), "already releasing output");
         directory = null;
+        batchGroupIds = null;
     }
 
     private boolean isReleasingOutput()
@@ -280,6 +307,13 @@ public final class FlatHash
     public void putIfAbsent(Block[] blocks, int offset, int length, long[] hashes, int[] groupIds)
     {
         checkAvailableCapacity(length);
+        if (isLarge()) {
+            for (int start = 0; start < length; start += LARGE_TABLE_BATCH_SIZE) {
+                int batchSize = min(LARGE_TABLE_BATCH_SIZE, length - start);
+                System.arraycopy(putBatchIfAbsent(blocks, offset + start, batchSize, hashes, start), 0, groupIds, offset + start, batchSize);
+            }
+            return;
+        }
         long[] directory = this.directory;
         int groupMask = this.groupMask;
         for (int i = 0; i < length; i++) {
@@ -293,10 +327,99 @@ public final class FlatHash
     public void putIfAbsent(Block[] blocks, int offset, int length, long[] hashes)
     {
         checkAvailableCapacity(length);
+        if (isLarge()) {
+            for (int start = 0; start < length; start += LARGE_TABLE_BATCH_SIZE) {
+                putBatchIfAbsent(blocks, offset + start, min(LARGE_TABLE_BATCH_SIZE, length - start), hashes, start);
+            }
+            return;
+        }
         long[] directory = this.directory;
         int groupMask = this.groupMask;
         for (int i = 0; i < length; i++) {
             putIfAbsent(directory, groupMask, blocks, offset + i, hashes[i]);
+        }
+    }
+
+    /**
+     * Inserts a batch of at most {@link #LARGE_TABLE_BATCH_SIZE} positions in short passes over all of them, so that the
+     * cache misses of many positions overlap. One full probe after the other would wait for the directory and then for the
+     * record of each position. The first pass takes a candidate group for each position from the directory. The second
+     * rejects the candidates whose cached hash does not match or, without cached hashes, whose values do not match. The
+     * last pass compares the values of the candidates that passed on their hash, and probes for every position still
+     * without a group. It reads the current directory, so it finds the groups that earlier positions of the batch have
+     * added. A candidate that matches stays right, because the table has one group for each value and never changes it.
+     *
+     * @param hashesOffset the index of the hash of position {@code offset}
+     * @return the group id of each position of the batch, in an array that the next batch overwrites
+     */
+    private int[] putBatchIfAbsent(Block[] blocks, int offset, int length, long[] hashes, int hashesOffset)
+    {
+        if (batchGroupIds == null) {
+            batchGroupIds = new int[LARGE_TABLE_BATCH_SIZE];
+        }
+        int[] groupIds = batchGroupIds;
+        findCandidates(hashes, hashesOffset, length, groupIds);
+        boolean cacheHashValue = this.cacheHashValue;
+        if (cacheHashValue) {
+            rejectMismatchedHashes(hashes, hashesOffset, length, groupIds);
+        }
+        else {
+            rejectMismatchedValues(blocks, offset, length, hashes, hashesOffset, groupIds);
+        }
+
+        long[] directory = this.directory;
+        int groupMask = this.groupMask;
+        for (int i = 0; i < length; i++) {
+            int groupId = groupIds[i];
+            // without a cached hash, the previous pass has compared the values
+            if (groupId == NO_GROUP || (cacheHashValue && !valueIdentical(groupId, blocks, offset + i, hashes[hashesOffset + i]))) {
+                groupIds[i] = putIfAbsent(directory, groupMask, blocks, offset + i, hashes[hashesOffset + i]);
+            }
+        }
+        return groupIds;
+    }
+
+    /**
+     * Writes the group id in the first matching slot of each hash's home group, which is nearly always the group of the value
+     * if the table has one, or {@link #NO_GROUP}.
+     */
+    private void findCandidates(long[] hashes, int hashesOffset, int length, int[] candidates)
+    {
+        long[] directory = this.directory;
+        int groupMask = this.groupMask;
+        for (int i = 0; i < length; i++) {
+            long mixedHash = mix(hashes[hashesOffset + i]);
+            int groupStart = homeGroup(mixedHash, groupMask) * LONGS_PER_GROUP;
+            long matches = match(directory[groupStart], controlByte(mixedHash) * CONTROL_LOW_BITS);
+            // Without a match, this reads slot 0. The group id is read before the test for a match, because a mispredicted
+            // branch would hold up the loads of the next positions until the control bytes arrive.
+            int slot = (Long.numberOfTrailingZeros(matches) >>> 3) & (SLOTS_PER_GROUP - 1);
+            int groupId = getGroupId(directory, groupStart, slot);
+            candidates[i] = matches == 0 ? NO_GROUP : groupId;
+        }
+    }
+
+    private void rejectMismatchedHashes(long[] hashes, int hashesOffset, int length, int[] candidates)
+    {
+        byte[][] slabs = records.slabs();
+        int shift = records.shift();
+        int slabMask = records.mask();
+        int recordSize = records.recordSize();
+        for (int i = 0; i < length; i++) {
+            int groupId = candidates[i];
+            if (groupId != NO_GROUP && hashes[hashesOffset + i] != (long) LONG_HANDLE.get(slabs[groupId >>> shift], (groupId & slabMask) * recordSize)) {
+                candidates[i] = NO_GROUP;
+            }
+        }
+    }
+
+    private void rejectMismatchedValues(Block[] blocks, int offset, int length, long[] hashes, int hashesOffset, int[] candidates)
+    {
+        for (int i = 0; i < length; i++) {
+            int groupId = candidates[i];
+            if (groupId != NO_GROUP && !valueIdentical(groupId, blocks, offset + i, hashes[hashesOffset + i])) {
+                candidates[i] = NO_GROUP;
+            }
         }
     }
 
@@ -335,7 +458,7 @@ public final class FlatHash
             long matches = match(control, repeatedControl);
             while (matches != 0) {
                 int slot = Long.numberOfTrailingZeros(matches) >>> 3;
-                int groupId = (int) (directory[groupStart + 1 + (slot >>> 1)] >>> groupIdShift(slot));
+                int groupId = getGroupId(directory, groupStart, slot);
                 if (valueIdentical(groupId, blocks, position, hash)) {
                     return groupId;
                 }
@@ -371,6 +494,11 @@ public final class FlatHash
         int slotInGroup = slot & (SLOTS_PER_GROUP - 1);
         directory[groupStart] |= controlByte(mixedHash) << (slotInGroup << 3);
         directory[groupStart + 1 + (slotInGroup >>> 1)] |= (long) groupId << groupIdShift(slotInGroup);
+    }
+
+    private static int getGroupId(long[] directory, int groupStart, int slotInGroup)
+    {
+        return (int) (directory[groupStart + 1 + (slotInGroup >>> 1)] >>> groupIdShift(slotInGroup));
     }
 
     private static int groupIdShift(int slotInGroup)

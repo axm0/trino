@@ -48,23 +48,24 @@ public class TestFlatHash
         int keyCount = 3_000;
         testKeysStartingInSameGroup(ImmutableList.of(BIGINT), keyCount, createLongSequenceBlock(0, keyCount));
 
-        // two consecutive keys differ only in the last byte of the last string
+        // Two consecutive keys differ only in the last byte of the last string. The strings make the table large, so that
+        // it probes for a batch in several passes.
         testKeysStartingInSameGroup(
                 ImmutableList.of(VARCHAR, new ArrayType(BIGINT), VARCHAR),
                 keyCount,
-                createStringsBlock(IntStream.range(0, keyCount).mapToObj(key -> "%0100d".formatted(key / 2)).toList()),
+                createStringsBlock(IntStream.range(0, keyCount).mapToObj(key -> "%0200d".formatted(key / 2)).toList()),
                 createArrayBigintBlock(IntStream.range(0, keyCount).mapToObj(key -> ImmutableList.of(key / 2L)).toList()),
-                createStringsBlock(IntStream.range(0, keyCount).mapToObj("%0100d"::formatted).toList()));
+                createStringsBlock(IntStream.range(0, keyCount).mapToObj("%0200d"::formatted).toList()));
 
         // the same with too many strings for slots, some of them null, empty, or short
         testKeysStartingInSameGroup(
                 ImmutableList.of(VARCHAR, VARCHAR, new ArrayType(BIGINT), VARCHAR, VARCHAR),
                 keyCount,
-                createStringsBlock(IntStream.range(0, keyCount).mapToObj(key -> "%0100d".formatted(key / 2)).toList()),
+                createStringsBlock(IntStream.range(0, keyCount).mapToObj(key -> "%0200d".formatted(key / 2)).toList()),
                 createStringsBlock(IntStream.range(0, keyCount).mapToObj(key -> key / 2 % 3 == 0 ? null : "x".repeat(key / 2 % 14)).toList()),
                 createArrayBigintBlock(IntStream.range(0, keyCount).mapToObj(key -> ImmutableList.of(key / 2L)).toList()),
                 createStringsBlock(IntStream.range(0, keyCount).mapToObj(key -> String.valueOf(key / 2)).toList()),
-                createStringsBlock(IntStream.range(0, keyCount).mapToObj("%0100d"::formatted).toList()));
+                createStringsBlock(IntStream.range(0, keyCount).mapToObj("%0200d"::formatted).toList()));
     }
 
     private static void testKeysStartingInSameGroup(List<Type> types, int keyCount, Block... blocks)
@@ -91,6 +92,7 @@ public class TestFlatHash
             assertThat(flatHash.size()).isEqualTo(keyCount);
         }
         assertThat(flatHash.getCapacity()).isGreaterThan(initialCapacity * 4);
+        assertThat(flatHash.hasProbedInBatches()).isEqualTo(types.contains(VARCHAR));
 
         BlockBuilder[] blockBuilders = types.stream().map(type -> type.createBlockBuilder(null, keyCount)).toArray(BlockBuilder[]::new);
         for (int groupId = 0; groupId < keyCount; groupId++) {

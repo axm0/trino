@@ -557,6 +557,48 @@ public class TestGroupByHash
     }
 
     @Test
+    public void testLargeTableFindsKeysOfSameBatch()
+    {
+        int groupCount = 100_000;
+        // each new key comes three times in a row, but for an older key in between
+        long[] keys = IntStream.range(0, groupCount * 4)
+                .mapToLong(position -> position % 4 == 1 ? position / 8 : position / 4)
+                .toArray();
+        Page page = new Page(new LongArrayBlock(keys.length, Optional.empty(), keys));
+        // the groups are numbered in the order of their first position
+        int[] expectedGroupIds = Arrays.stream(keys).mapToInt(Math::toIntExact).toArray();
+
+        FlatHashStrategyCompiler hashStrategyCompiler = new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators()));
+        for (boolean cacheHashValue : new boolean[] {false, true}) {
+            AtomicInteger availableUpdates = new AtomicInteger();
+            FlatGroupByHash groupByHash = new FlatGroupByHash(
+                    ImmutableList.of(BIGINT),
+                    cacheHashValue,
+                    1,
+                    false,
+                    hashStrategyCompiler,
+                    () -> availableUpdates.getAndDecrement() > 0);
+
+            Work<?> addPage = groupByHash.addPage(page);
+            // every growth waits for memory first, and adds nothing while it waits
+            while (!addPage.process()) {
+                int groupCountWhenBlocked = groupByHash.getGroupCount();
+                assertThat(addPage.process()).isFalse();
+                assertThat(groupByHash.getGroupCount()).isEqualTo(groupCountWhenBlocked);
+                // a growth asks once for the memory, and once more when it is done
+                availableUpdates.set(2);
+            }
+            assertThat(groupByHash.getGroupCount()).isEqualTo(groupCount);
+            assertThat(groupByHash.hasProbedInBatches()).isTrue();
+
+            Work<int[]> getGroupIds = groupByHash.getGroupIds(page);
+            assertThat(getGroupIds.process()).isTrue();
+            assertThat(getGroupIds.getResult()).isEqualTo(expectedGroupIds);
+            assertThat(groupByHash.getGroupCount()).isEqualTo(groupCount);
+        }
+    }
+
+    @Test
     public void testInputChargedUntilHashIsDone()
     {
         // a small region shares, and so retains, its block's whole backing array
