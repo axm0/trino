@@ -369,7 +369,7 @@ public class SemiTransactionalHiveMetastore
             return resultBuilder.buildOrThrow();
         }
 
-        Map<String, Partition> existingPartitions = getExistingPartitions(databaseName, tableName, partitionNames);
+        Map<String, Partition> existingPartitions = getExistingPartitions(databaseName, tableName, missingPartitions);
         if (delegate.useSparkTableStatistics()) {
             Map<String, Partition> unprocessedPartitions = new HashMap<>();
             existingPartitions.forEach((partitionName, partition) -> {
