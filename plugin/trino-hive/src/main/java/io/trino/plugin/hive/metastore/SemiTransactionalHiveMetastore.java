@@ -360,7 +360,10 @@ public class SemiTransactionalHiveMetastore
                 }
             }
             else {
-                resultBuilder.put(partitionName, partitionAction.data().statistics());
+                switch (partitionAction.type()) {
+                    case ADD, ALTER, INSERT_EXISTING, MERGE -> resultBuilder.put(partitionName, partitionAction.data().statistics());
+                    case DROP, DROP_PRESERVE_DATA -> throw new PartitionNotFoundException(table.get().getSchemaTableName(), partitionValues);
+                }
             }
         }
 
