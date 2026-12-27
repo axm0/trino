@@ -13,12 +13,14 @@
  */
 package io.trino.sql.query;
 
+import io.trino.Session;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import static io.trino.SystemSessionProperties.DISTINCT_AGGREGATIONS_STRATEGY;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -230,6 +232,24 @@ public class TestDistinctAggregations
                         "   (2, 20, 300)," +
                         "   (3, 30, 300)) t(x, y, z)"))
                 .matches("VALUES (BIGINT '6', BIGINT '60', BIGINT '900')");
+    }
+
+    @Test
+    public void testMixedDistinctOnJoinedColumns()
+    {
+        // the scalar subquery delays turning the outer join into an inner join until after the distinct aggregation is rewritten,
+        // and then the join condition makes the argument of min equal to the argument of count(DISTINCT)
+        Session session = Session.builder(assertions.getDefaultSession())
+                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
+                .build();
+        assertThat(assertions.query(session,
+                """
+                SELECT count(*), min(r.x), count(DISTINCT l.x)
+                FROM (VALUES 1, 2, 2, 3) l(x)
+                RIGHT JOIN (VALUES 1, 2, 3, 4) r(x) ON l.x = r.x
+                WHERE l.x > (SELECT min(v) FROM (VALUES 0, 1) t(v))
+                """))
+                .matches("VALUES (BIGINT '4', 1, BIGINT '3')");
     }
 
     @Test

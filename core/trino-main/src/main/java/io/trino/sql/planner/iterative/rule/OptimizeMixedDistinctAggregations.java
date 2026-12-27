@@ -249,8 +249,8 @@ public class OptimizeMixedDistinctAggregations
         // Add coalesce projection node to handle count(), count_if(), approx_distinct() functions return a non-null result without any input
         ImmutableMap.Builder<Symbol, Symbol> coalesceSymbolsBuilder = ImmutableMap.builder();
         ImmutableSet.Builder<Symbol> nonDistinctAggregationArguments = ImmutableSet.builder();
-        // this is just to avoid duplicating columns in group 0 in case multiple non-distinct and at least one distinct aggregation use the same symbol
-        Map<Symbol, Symbol> duplicatedGroupIdInputToOutput = new HashMap<>();
+        // GroupIdNode output for each non-distinct aggregation argument, shared by the non-distinct aggregations that use the same symbol
+        Map<Symbol, Symbol> nonDistinctArgumentToGroupIdOutput = new HashMap<>();
         if (hasNonDistinctAggregation) {
             // prepare inner and outer aggregations for the non-distinct aggregation
             for (Entry<Symbol, Aggregation> entry : node.getAggregations().entrySet()) {
@@ -264,14 +264,11 @@ public class OptimizeMixedDistinctAggregations
                     for (Expression argument : originalAggregation.getArguments()) {
                         Symbol argumentSymbol = Symbol.from(argument);
 
-                        Symbol finalArgumentSymbol = argumentSymbol;
-                        if (originalDistinctAggregationArguments.contains(argumentSymbol)) {
-                            // argument symbol is used both in distinct and non-distinct aggregations
-                            // we need to duplicate the column in groupId node so that it is used as argument for non-distinct aggregation but not grouped by
-                            finalArgumentSymbol = duplicatedGroupIdInputToOutput.computeIfAbsent(
-                                    argumentSymbol,
-                                    symbol -> symbolAllocator.newSymbol("gid-non-distinct", symbol.type()));
-                        }
+                        // the argument gets a new GroupIdNode output, so it is aggregated in grouping set 0 but never grouped by,
+                        // even if a later optimizer finds the argument equal to a distinct aggregation argument (e.g. through a join condition)
+                        Symbol finalArgumentSymbol = nonDistinctArgumentToGroupIdOutput.computeIfAbsent(
+                                argumentSymbol,
+                                symbol -> symbolAllocator.newSymbol("gid-non-distinct", symbol.type()));
                         groupIdOutputToInputColumnMapping.put(finalArgumentSymbol, argumentSymbol);
 
                         mappedArguments.add(finalArgumentSymbol.toSymbolReference());
@@ -323,7 +320,7 @@ public class OptimizeMixedDistinctAggregations
                 context.getIdAllocator().getNextId(),
                 node.getSource(),
                 createGroups(node.getGroupingKeys(), nonDistinctAggregationArguments.build(), hasNonDistinctAggregation, distinctAggregationArgumentToGroupIdMap),
-                groupIdOutputToInputColumnMapping.buildKeepingLast(), // we use buildKeepingLast not, buildOrThrow because aggregation inputs can use symbols from grouping keys
+                groupIdOutputToInputColumnMapping.buildKeepingLast(), // not buildOrThrow: a distinct aggregation argument can be a grouping key, and non-distinct aggregations can share arguments
                 ImmutableList.of(),
                 groupSymbol);
 
@@ -331,7 +328,7 @@ public class OptimizeMixedDistinctAggregations
         //      SELECT a1, a2,..., an, F1(b1) as f1, F2(b2) as f2,...., Fm(bm) as fm, c1,...., (ck), group
         // part in the optimized plan mentioned above.
         //
-        // The inner AggregateNode aggregates on the symbols that the original AggregationNode aggregated on.
+        // The inner AggregateNode aggregates on the GroupIdNode outputs of the symbols that the original AggregationNode aggregated on.
         // Outer aggregation node will aggregate on the output symbols of this new node
         //
         Set<Symbol> innerAggregationGropingKeys = ImmutableSet.<Symbol>builder()
