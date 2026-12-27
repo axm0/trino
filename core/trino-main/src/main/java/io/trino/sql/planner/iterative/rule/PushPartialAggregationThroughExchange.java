@@ -137,12 +137,14 @@ public class PushPartialAggregationThroughExchange
     {
         boolean decomposable = aggregationNode.isDecomposable(context.getSession(), plannerContext.getMetadata());
 
-        if (aggregationNode.getStep() == SINGLE &&
-                aggregationNode.hasEmptyGroupingSet() &&
+        // aggregation over the empty grouping set and other grouping sets in a partitioned stage needs a partial below the
+        // exchange, whether or not partial aggregation is preferred: the partial produces the default intermediate for the
+        // empty grouping set, which is routed to the final aggregation that owns it
+        boolean partialRequired = aggregationNode.hasEmptyGroupingSet() &&
                 aggregationNode.hasNonEmptyGroupingSet() &&
-                exchangeNode.getType() == REPARTITION) {
-            // single-step aggregation w/ empty grouping sets in a partitioned stage, so we need a partial that will produce
-            // the default intermediates for the empty grouping set that will be routed to the appropriate final aggregation.
+                exchangeNode.getType() == REPARTITION;
+
+        if (aggregationNode.getStep() == SINGLE && partialRequired) {
             // TODO: technically, AddExchanges generates a broken plan that this rule "fixes"
             checkState(
                     decomposable,
@@ -150,7 +152,7 @@ public class PushPartialAggregationThroughExchange
             return Optional.of(split(aggregationNode, context));
         }
 
-        if (!decomposable || !preferPartialAggregation(context.getSession())) {
+        if (!decomposable || !(partialRequired || preferPartialAggregation(context.getSession()))) {
             return Optional.empty();
         }
 
