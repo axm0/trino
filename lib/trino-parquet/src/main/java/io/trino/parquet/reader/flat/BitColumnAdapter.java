@@ -78,15 +78,25 @@ public class BitColumnAdapter
     }
 
     @Override
-    public void decodeDictionaryIds(BitBuffer values, int offset, int length, int[] ids, BitBuffer dictionary)
+    public void decodeDictionaryIds(BitBuffer values, int offset, int length, int[] ids, int idsOffset, BitBuffer dictionary)
     {
         for (int i = 0; i < length; i++) {
-            if (isSet(dictionary.getValues(), 0, ids[i])) {
+            if (isSet(dictionary.getValues(), 0, ids[idsOffset + i])) {
                 set(values.getValues(), 0, offset + i);
             }
             else {
                 clear(values.getValues(), 0, offset + i);
             }
+        }
+    }
+
+    @Override
+    public void decodeScatteredDictionaryIds(BitBuffer values, int offset, long validBits, int[] ids, int idsOffset, BitBuffer dictionary)
+    {
+        int count = Long.bitCount(validBits);
+        for (int i = 0; i < count; i++) {
+            decodeDictionaryIds(values, offset + Long.numberOfTrailingZeros(validBits), 1, ids, idsOffset + i, dictionary);
+            validBits &= validBits - 1;
         }
     }
 

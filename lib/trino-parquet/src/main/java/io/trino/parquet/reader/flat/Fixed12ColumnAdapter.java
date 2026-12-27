@@ -59,14 +59,28 @@ public class Fixed12ColumnAdapter
     }
 
     @Override
-    public void decodeDictionaryIds(int[] values, int offset, int length, int[] ids, int[] dictionary)
+    public void decodeDictionaryIds(int[] values, int offset, int length, int[] ids, int idsOffset, int[] dictionary)
     {
         for (int i = 0; i < length; i++) {
-            int id = 3 * ids[i];
+            int id = 3 * ids[idsOffset + i];
             int destinationIndex = 3 * (offset + i);
             values[destinationIndex] = dictionary[id];
             values[destinationIndex + 1] = dictionary[id + 1];
             values[destinationIndex + 2] = dictionary[id + 2];
+        }
+    }
+
+    @Override
+    public void decodeScatteredDictionaryIds(int[] values, int offset, long validBits, int[] ids, int idsOffset, int[] dictionary)
+    {
+        int count = Long.bitCount(validBits);
+        for (int i = 0; i < count; i++) {
+            int id = 3 * ids[idsOffset + i];
+            int destinationIndex = 3 * (offset + Long.numberOfTrailingZeros(validBits));
+            values[destinationIndex] = dictionary[id];
+            values[destinationIndex + 1] = dictionary[id + 1];
+            values[destinationIndex + 2] = dictionary[id + 2];
+            validBits &= validBits - 1;
         }
     }
 

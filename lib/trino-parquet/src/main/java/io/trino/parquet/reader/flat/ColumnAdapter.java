@@ -111,7 +111,46 @@ public interface ColumnAdapter<BufferType>
         }
     }
 
-    void decodeDictionaryIds(BufferType values, int offset, int length, int[] ids, BufferType dictionary);
+    void decodeDictionaryIds(BufferType values, int offset, int length, int[] ids, int idsOffset, BufferType dictionary);
+
+    /// Decodes one id for every set bit of `validBits`, where bit 0 is the position `offset`. Other positions are not
+    /// written.
+    void decodeScatteredDictionaryIds(BufferType values, int offset, long validBits, int[] ids, int idsOffset, BufferType dictionary);
+
+    /// Decodes the ids of the non-null values directly to the positions that are set in the validity bitmap, which uses
+    /// the [io.trino.spi.block.Bitmap] encoding.
+    default void decodeNullableDictionaryIds(BufferType values, int offset, int length, int[] ids, BufferType dictionary, long[] valueIsValid, int nonNullCount)
+    {
+        // Benchmarking shows decoding value by value is faster once a validity word contains this many short runs.
+        int scatteredTransitionThreshold = 8;
+        int idsOffset = 0;
+        int endOffset = offset + length;
+        while (idsOffset < nonNullCount && offset < endOffset) {
+            int bitsInWord = Math.min(Long.SIZE, endOffset - offset);
+            long validBits = getBits(valueIsValid, 0, offset, bitsInWord);
+            if (countTransitions(validBits, bitsInWord) >= scatteredTransitionThreshold) {
+                decodeScatteredDictionaryIds(values, offset, validBits, ids, idsOffset, dictionary);
+                idsOffset += Long.bitCount(validBits);
+            }
+            else {
+                int runOffset = offset;
+                while (validBits != 0) {
+                    int nullCount = Long.numberOfTrailingZeros(validBits);
+                    runOffset += nullCount;
+                    validBits >>>= nullCount;
+                    int validCount = Long.numberOfTrailingZeros(~validBits);
+                    decodeDictionaryIds(values, runOffset, validCount, ids, idsOffset, dictionary);
+                    idsOffset += validCount;
+                    if (validCount == Long.SIZE) {
+                        break;
+                    }
+                    runOffset += validCount;
+                    validBits >>>= validCount;
+                }
+            }
+            offset += bitsInWord;
+        }
+    }
 
     long getSizeInBytes(BufferType values);
 

@@ -54,6 +54,8 @@ public class TestBitUnpackers
 
                 int[] parquetUnpackerOutput = new int[outputOffset + length];
                 int[] optimizedUnpackerOutput = new int[outputOffset + length];
+                // Decoders reuse the output, so every value must be written, even at bit width 0
+                Arrays.fill(optimizedUnpackerOutput, outputOffset, outputOffset + length, -1);
                 parquetUnpacker.unpack(parquetUnpackerOutput, outputOffset, asSliceStream(buffer, padding, dataSize), length);
                 SimpleSliceInputStream optimizedUnpackerInput = asSliceStream(buffer, padding, dataSize);
                 optimizedUnpacker.unpack(optimizedUnpackerOutput, outputOffset, optimizedUnpackerInput, length);

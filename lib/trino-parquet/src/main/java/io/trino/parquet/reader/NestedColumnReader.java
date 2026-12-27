@@ -166,6 +166,7 @@ public class NestedColumnReader<BufferType>
 
         readOffset = 0;
         nextBatchSize = 0;
+        updateMemoryUsage();
         return columnChunk;
     }
 
@@ -721,6 +722,11 @@ public class NestedColumnReader<BufferType>
             if (nonNullCount == 0) {
                 valueBuffers.add(columnAdapter.createBuffer(existingValueCount));
             }
+            else if (valueDecoder instanceof DictionaryDecoder<T> dictionaryDecoder) {
+                T outBuffer = columnAdapter.createBuffer(existingValueCount);
+                dictionaryDecoder.readNullable(outBuffer, valueIsValid, 0, nonNullCount, existingValueCount);
+                valueBuffers.add(outBuffer);
+            }
             else {
                 // Read data values to a temporary array and unpack the nulls to the actual destination
                 T outBuffer = columnAdapter.createBuffer(existingValueCount);
@@ -811,11 +817,8 @@ public class NestedColumnReader<BufferType>
                 ids.add(dummy);
             }
             else {
-                // Read data values to a temporary array and unpack the nulls to the actual destination
-                int[] tmpBuffer = new int[nonNullCount];
-                dictionaryDecoder.readDictionaryIds(tmpBuffer, 0, nonNullCount);
                 int[] positionsBuffer = new int[existingValueCount];
-                unpackDictionaryNullId(tmpBuffer, positionsBuffer, valueIsValid, 0, existingValueCount, dictionaryDecoder.getDictionarySize());
+                dictionaryDecoder.readNullableDictionaryIds(positionsBuffer, valueIsValid, 0, nonNullCount, existingValueCount);
                 ids.add(positionsBuffer);
             }
             totalNonNullsCount += nonNullCount;
